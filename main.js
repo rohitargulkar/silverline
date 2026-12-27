@@ -266,11 +266,17 @@ app.whenReady().then(async () => {
   h('photo:info', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return info(file); });
   h('photo:decode', (w, file, maxPx, l, c) => { if (!isAllowed(file)) throw new Error('not allowed'); return decode(file, maxPx, l, c); });
   h('sidecar:read', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return readJSON(sidecarPath(file), {}); });
-  h('sidecar:write', async (w, file, data) => {
+  // Writes to one sidecar run one after another, so quick key presses can't overwrite each other.
+  const sideQueue = new Map();
+  h('sidecar:write', (w, file, data) => {
     if (!isAllowed(file)) throw new Error('not allowed');
-    const prev = await readJSON(sidecarPath(file), {});
-    await writeJSON(sidecarPath(file), { ...prev, ...data, app: 'Silverline', updated: new Date().toISOString() });
-    return true;
+    const job = (sideQueue.get(file) || Promise.resolve()).catch(() => {}).then(async () => {
+      const prev = await readJSON(sidecarPath(file), {});
+      await writeJSON(sidecarPath(file), { ...prev, ...data, app: 'Silverline', updated: new Date().toISOString() });
+      return true;
+    });
+    sideQueue.set(file, job);
+    return job;
   });
   h('layer:save', async (w, file, id, imagePngB64, maskPngB64) => {
     if (!isAllowed(file)) throw new Error('not allowed');

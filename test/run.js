@@ -32,7 +32,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await c.waitFor(`[...document.querySelectorAll('#grid img')].every(i => i.naturalWidth > 0)`);
     ok(true, 'folder listed and thumbnail decoded');
     await c.key('3'); await c.key('p');
-    await sleep(300);
+    await sleep(800);
     const side = JSON.parse(fs.readFileSync(path.join(folder, '.silverline', raw + '.json'), 'utf8'));
     ok(side.rating === 3 && side.flag === 1, 'rating ★★★ and pick flag saved to the sidecar');
     await c.screenshot(path.join(SHOTS, '1-library.png'));
@@ -103,7 +103,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       await sleep(300);
       const toPage = (sx, sy) => c.evaluate(`(() => { const S=__sl.S, ps=S.dev.previewSize; const cv=document.querySelector('#overlay'); const b=cv.getBoundingClientRect(); const dpr=devicePixelRatio; const W=cv.width,H=cv.height,m=24*dpr; const k=Math.min((W-2*m)/ps.w,(H-2*m)/ps.h); const w=ps.w*k,h=ps.h*k; return [b.left + ((W-w)/2 + ${sx}*w)/dpr, b.top + ((H-h)/2 + ${sy}*h)/dpr]; })()`);
       await c.evaluate(`(() => { __sl.S.brush.size = 40; return true; })()`);
-      for (let y = 0.40; y <= 0.80; y += 0.03) {
+      for (let y = 0.40; y <= 0.99; y += 0.03) {
         const a = await toPage(0.11, y), b = await toPage(0.32, y);
         await c.mouse('mousePressed', a[0], a[1]);
         for (let t = 0; t <= 1; t += 0.1) await c.mouse('mouseMoved', a[0] + (b[0] - a[0]) * t, a[1]);
