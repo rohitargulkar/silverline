@@ -1,0 +1,324 @@
+// Silverline: main (Node) process.
+// Owns files, the Swift RAW helper, sidecars, presets, export encoding and the AI (Codex) call.
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const fsp = fs.promises;
+const os = require('os');
+const crypto = require('crypto');
+const { execFile, spawn } = require('child_process');
+const { pathToFileURL } = require('url');
+
+const RAW_EXT = ['.arw', '.cr2', '.cr3', '.nef', '.nrw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw'];
+const SIDE_DIR = '.silverline';
+const RAWTOOL = path.join(__dirname, 'bin', 'rawtool');
+
+const userDir = () => app.getPath('userData');
+const cacheDir = () => path.join(userDir(), 'cache');
+const thumbDir = () => path.join(userDir(), 'thumbs');
+const editedThumbPath = (file) => path.join(thumbDir(), 'edited-' + hash(file) + '.jpg');
+const statePath = () => path.join(userDir(), 'state.json');
+const presetPath = () => path.join(userDir(), 'presets.json');
+
+// ---------- small helpers ----------
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+      if (err) reject(new Error((stderr || err.message).toString().trim()));
+      else resolve(stdout.toString());
+    });
+  });
+}
+const hash = (s) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
+async function readJSON(p, fallback) {
+  try { return JSON.parse(await fsp.readFile(p, 'utf8')); } catch { return fallback; }
+}
+async function writeJSON(p, v) {
+  await fsp.mkdir(path.dirname(p), { recursive: true });
+  const tmp = p + '.tmp';
+  await fsp.writeFile(tmp, JSON.stringify(v, null, 1));
+  await fsp.rename(tmp, p);
+}
+const sidecarPath = (file) => path.join(path.dirname(file), SIDE_DIR, path.basename(file) + '.json');
+const layerDir = (file) => path.join(path.dirname(file), SIDE_DIR, path.basename(file) + '.layers');
+
+// Only files under folders the user imported (plus our own cache) may be served to the window.
+let allowedRoots = new Set();
+function isAllowed(p) {
+  const r = path.resolve(p);
+  if (r.startsWith(userDir() + path.sep)) return true;
+  for (const root of allowedRoots) if (r.startsWith(root + path.sep)) return true;
+  return false;
+}
+
+// ---------- state ----------
+async function loadState() {
+  const s = await readJSON(statePath(), { folders: [], lastFolder: null, export: {} });
+  allowedRoots = new Set(s.folders.map((f) => path.resolve(f)));
+  return { ...s, exportDefaultDir: path.join(app.getPath('pictures'), 'Silverline Exports') };
+}
+async function saveState(s) { const { exportDefaultDir, ...rest } = s; await writeJSON(statePath(), rest); }
+
+// ---------- library ----------
+async function listFolder(folder) {
+  const names = await fsp.readdir(folder);
+  const files = names
+    .filter((n) => !n.startsWith('.'))
+    .filter((n) => RAW_EXT.includes(path.extname(n).toLowerCase()))
+    .sort();
+  const out = [];
+  for (const n of files) {
+    const file = path.join(folder, n);
+    const side = await readJSON(sidecarPath(file), {});
+    out.push({
+      file, name: n,
+      isRaw: RAW_EXT.includes(path.extname(n).toLowerCase()),
+      rating: side.rating || 0, flag: side.flag || 0,
+      editedThumb: fs.existsSync(editedThumbPath(file)) ? editedThumbPath(file) : null,
+      edited: !!(side.settings && Object.keys(side.settings).length),
+    });
+  }
+  return out;
+}
+
+async function thumbnail(file) {
+  await fsp.mkdir(thumbDir(), { recursive: true });
+  const st = await fsp.stat(file);
+  const out = path.join(thumbDir(), hash(file + st.mtimeMs) + '.jpg');
+  if (!fs.existsSync(out)) await run(RAWTOOL, ['thumb', file, out, '640']);
+  return out;
+}
+
+const infoCache = new Map();
+async function info(file) {
+  if (!infoCache.has(file)) infoCache.set(file, JSON.parse(await run(RAWTOOL, ['info', file])));
+  return infoCache.get(file);
+}
+
+// Decoded linear pixels, cached on disk per file + size + noise settings.
+async function decode(file, maxPx, lumaNR, colorNR) {
+  await fsp.mkdir(cacheDir(), { recursive: true });
+  const st = await fsp.stat(file);
+  const key = hash([file, st.mtimeMs, maxPx, lumaNR, colorNR].join('|'));
+  const out = path.join(cacheDir(), key + '.bin');
+  if (!fs.existsSync(out)) {
+    const tmp = out + '.part';
+    await run(RAWTOOL, ['decode', file, tmp, String(maxPx), String(lumaNR), String(colorNR)]);
+    await fsp.rename(tmp, out);
+    pruneCache().catch(() => {});
+  }
+  return out;
+}
+// Keep the decode cache under ~3 GB.
+async function pruneCache() {
+  const dir = cacheDir();
+  const items = [];
+  for (const n of await fsp.readdir(dir)) {
+    const p = path.join(dir, n);
+    const s = await fsp.stat(p);
+    items.push({ p, size: s.size, t: s.atimeMs });
+  }
+  items.sort((a, b) => b.t - a.t);
+  let total = 0;
+  for (const it of items) { total += it.size; if (total > 3e9) await fsp.unlink(it.p).catch(() => {}); }
+}
+
+// ---------- AI object edit through Codex (ChatGPT plan, no API key) ----------
+function findCodex() {
+  const candidates = [
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    '/Applications/Codex.app/Contents/Resources/codex',
+    path.join(os.homedir(), '.local/bin/codex'),
+    '/usr/local/bin/codex', '/opt/homebrew/bin/codex',
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || null;
+}
+
+let aiProc = null;
+async function aiEdit(win, { contextPng, cropPng, maskPng, prompt }) {
+  const codex = findCodex();
+  if (!codex) throw new Error('Codex was not found. Install the ChatGPT app and sign in to Codex.');
+  const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-ai-'));
+  const write = (n, b64) => fsp.writeFile(path.join(work, n), Buffer.from(b64, 'base64'));
+  await write('1-whole-photo.png', contextPng);
+  await write('2-crop-to-edit.png', cropPng);
+  await write('3-mask.png', maskPng);
+
+  const instructions = [
+    'You are the retouching step inside a photo editor. Use your built-in image generation tool exactly once, in edit mode, and do not run any shell commands or write any files.',
+    'Attached images:',
+    '  1. 1-whole-photo.png - the whole photo, only for context (light direction, colour, perspective). The red box shows where the crop comes from.',
+    '  2. 2-crop-to-edit.png - THE IMAGE TO EDIT.',
+    '  3. 3-mask.png - same size as image 2. White = the only area you may change. Black = must stay exactly as it is.',
+    '',
+    `The photographer's request: "${prompt.replace(/"/g, "'")}"`,
+    '',
+    'Edit image 2 so the request is carried out inside the white area only.',
+    'Keep the same framing, the same aspect ratio, the same camera angle and lens perspective, the same lighting, colour temperature, depth of field, sharpness and noise/grain as the rest of the photo, so the change blends in invisibly.',
+    'Do not crop, zoom, shift, recolour or restyle anything. Everything in the black area must stay as it is.',
+    'Return only the edited version of image 2, photorealistic.',
+  ].join('\n');
+
+  const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--json', '--ephemeral',
+    '-C', work,
+    '-i', path.join(work, '1-whole-photo.png'), '-i', path.join(work, '2-crop-to-edit.png'), '-i', path.join(work, '3-mask.png')];
+  // No prompt argument: -i takes several values, so the prompt goes in on stdin.
+  const send = (msg) => { if (!win.isDestroyed()) win.webContents.send('ai:progress', msg); };
+  send('Sending the crop to ChatGPT (Codex)…');
+
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const proc = spawn(codex, args, { cwd: work, env: { ...process.env } });
+    aiProc = proc;
+    let threadId = null, buf = '', errText = '', lastMsg = '';
+    const timer = setTimeout(() => { proc.kill('SIGTERM'); }, 6 * 60 * 1000);
+    proc.stdout.on('data', (d) => {
+      buf += d.toString();
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        try {
+          const e = JSON.parse(line);
+          if (e.type === 'thread.started') threadId = e.thread_id;
+          if (e.item && e.item.tool === 'image_generation' && e.type === 'item.started') send('Generating the new pixels…');
+          if (e.item && e.item.type === 'agent_message' && e.item.text) lastMsg = e.item.text;
+        } catch { /* not JSON */ }
+      }
+    });
+    proc.stderr.on('data', (d) => { errText += d.toString(); });
+    proc.stdin.end(instructions);
+    proc.on('close', async (code) => {
+      clearTimeout(timer);
+      aiProc = null;
+      const genDir = threadId && path.join(os.homedir(), '.codex', 'generated_images', threadId);
+      let result = null;
+      try {
+        const files = (await fsp.readdir(genDir)).filter((n) => n.endsWith('.png'));
+        const withTime = await Promise.all(files.map(async (n) => ({ n, t: (await fsp.stat(path.join(genDir, n))).mtimeMs })));
+        withTime.sort((a, b) => b.t - a.t);
+        if (withTime.length) result = path.join(genDir, withTime[0].n);
+      } catch { /* none */ }
+      fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+      if (!result) {
+        const why = code === null || code === 143 ? 'stopped' : (lastMsg || errText.split('\n').filter(Boolean).slice(-3).join(' ') || `codex exited with ${code}`);
+        return reject(new Error('No image came back: ' + why));
+      }
+      const png = await fsp.readFile(result);
+      resolve({ png: png.toString('base64'), seconds: Math.round((Date.now() - started) / 1000) });
+    });
+  });
+}
+
+// ---------- window ----------
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1500, height: 940, minWidth: 1100, minHeight: 700,
+    backgroundColor: '#1a1a1b', title: 'Silverline',
+    titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 14 },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  win.loadURL('sl://app/index.html');
+  return win;
+}
+
+// Tests run against a separate profile so they never touch your real library.
+if (process.env.SILVERLINE_PROFILE) app.setPath('userData', process.env.SILVERLINE_PROFILE);
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'sl', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+]);
+
+app.whenReady().then(async () => {
+  await loadState();
+  protocol.handle('sl', async (req) => {
+    const u = new URL(req.url);
+    // Photos, thumbnails and decoded pixels are served from the same origin as the UI
+    // (so fetch() works), and only from imported folders or the app's own cache.
+    if (u.host === 'app' && u.pathname === '/__file') {
+      const p = u.searchParams.get('p');
+      if (!p || !isAllowed(p)) return new Response('not allowed', { status: 403 });
+      return net.fetch(pathToFileURL(p).toString());
+    }
+    if (u.host === 'app') {
+      const p = path.normalize(path.join(__dirname, 'renderer', decodeURIComponent(u.pathname)));
+      if (!p.startsWith(path.join(__dirname, 'renderer'))) return new Response('no', { status: 403 });
+      return net.fetch(pathToFileURL(p).toString());
+    }
+    return new Response('not found', { status: 404 });
+  });
+
+  const h = (name, fn) => ipcMain.handle(name, (e, ...a) => fn(BrowserWindow.fromWebContents(e.sender), ...a));
+  h('state:get', () => loadState());
+  h('state:set', async (w, patch) => { const s = await loadState(); Object.assign(s, patch); await saveState(s); return s; });
+  h('folder:pick', async (w) => {
+    const r = await dialog.showOpenDialog(w, { properties: ['openDirectory'], title: 'Import a folder of photos' });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const s = await loadState();
+    const f = r.filePaths[0];
+    if (!s.folders.includes(f)) s.folders.push(f);
+    s.lastFolder = f;
+    await saveState(s); allowedRoots.add(path.resolve(f));
+    return f;
+  });
+  h('folder:remove', async (w, f) => { const s = await loadState(); s.folders = s.folders.filter((x) => x !== f); if (s.lastFolder === f) s.lastFolder = s.folders[0] || null; await saveState(s); allowedRoots.delete(path.resolve(f)); return s; });
+  h('folder:list', (w, f) => { if (!allowedRoots.has(path.resolve(f))) throw new Error('folder not imported'); return listFolder(f); });
+  h('photo:thumb', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return thumbnail(file); });
+  h('photo:info', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return info(file); });
+  h('photo:decode', (w, file, maxPx, l, c) => { if (!isAllowed(file)) throw new Error('not allowed'); return decode(file, maxPx, l, c); });
+  h('sidecar:read', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return readJSON(sidecarPath(file), {}); });
+  h('sidecar:write', async (w, file, data) => {
+    if (!isAllowed(file)) throw new Error('not allowed');
+    const prev = await readJSON(sidecarPath(file), {});
+    await writeJSON(sidecarPath(file), { ...prev, ...data, app: 'Silverline', updated: new Date().toISOString() });
+    return true;
+  });
+  h('layer:save', async (w, file, id, imagePngB64, maskPngB64) => {
+    if (!isAllowed(file)) throw new Error('not allowed');
+    const dir = layerDir(file);
+    await fsp.mkdir(dir, { recursive: true });
+    const img = path.join(dir, id + '.png'), mask = path.join(dir, id + '-mask.png');
+    await fsp.writeFile(img, Buffer.from(imagePngB64, 'base64'));
+    await fsp.writeFile(mask, Buffer.from(maskPngB64, 'base64'));
+    return { image: img, mask };
+  });
+  h('thumb:save', async (w, file, b64) => {
+    if (!isAllowed(file)) throw new Error('not allowed');
+    await fsp.mkdir(thumbDir(), { recursive: true });
+    await fsp.writeFile(editedThumbPath(file), Buffer.from(b64, 'base64'));
+    return editedThumbPath(file);
+  });
+  h('presets:get', () => readJSON(presetPath(), []));
+  h('presets:set', (w, list) => writeJSON(presetPath(), list));
+  h('export:pickDir', async (w) => {
+    const r = await dialog.showOpenDialog(w, { properties: ['openDirectory', 'createDirectory'], title: 'Export to…' });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  // Receives finished sRGB pixels from the GPU and writes JPEG / PNG / TIFF with the camera EXIF.
+  h('export:write', async (w, { pixels, width, height, bits, format, quality, outDir, baseName, source }) => {
+    await fsp.mkdir(outDir, { recursive: true });
+    const ext = format === 'jpeg' ? 'jpg' : format === 'png' ? 'png' : 'tif';
+    let out = path.join(outDir, `${baseName}.${ext}`);
+    for (let i = 2; fs.existsSync(out); i++) out = path.join(outDir, `${baseName}-${i}.${ext}`);
+    const header = Buffer.alloc(16);
+    header.write('SLPX', 0); header.writeUInt32LE(width, 4); header.writeUInt32LE(height, 8); header.writeUInt32LE(bits, 12);
+    const tmp = path.join(os.tmpdir(), `silverline-${process.pid}-${Date.now()}.bin`);
+    await fsp.writeFile(tmp, Buffer.concat([header, Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength)]));
+    try { await run(RAWTOOL, ['encode', tmp, out, format, String(quality), String(bits), source]); }
+    finally { fsp.unlink(tmp).catch(() => {}); }
+    return out;
+  });
+  h('shell:reveal', (w, p) => shell.showItemInFolder(p));
+  h('ai:available', async () => {
+    const codex = findCodex();
+    if (!codex) return { ok: false, why: 'Codex not found (comes with the ChatGPT app).' };
+    try { const s = await run(codex, ['login', 'status']); return { ok: /logged in/i.test(s), why: s.trim() }; }
+    catch (e) { return { ok: false, why: e.message }; }
+  });
+  h('ai:edit', (w, req) => aiEdit(w, req));
+  h('ai:cancel', () => { if (aiProc) aiProc.kill('SIGTERM'); return true; });
+
+  createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+});
+
+app.on('window-all-closed', () => app.quit());
