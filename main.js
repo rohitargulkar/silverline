@@ -168,7 +168,9 @@ async function aiEdit(win, { contextPng, cropPng, maskPng, prompt }) {
 
   return new Promise((resolve, reject) => {
     const started = Date.now();
-    const proc = spawn(codex, args, { cwd: work, env: { ...process.env } });
+    // Subscription only: strip any API key so Codex can't fall back to billed API calls.
+    const env = { ...process.env }; delete env.OPENAI_API_KEY; delete env.CODEX_API_KEY; delete env.OPENAI_BASE_URL;
+    const proc = spawn(codex, args, { cwd: work, env });
     aiProc = proc;
     let threadId = null, buf = '', errText = '', lastMsg = '';
     const timer = setTimeout(() => { proc.kill('SIGTERM'); }, 6 * 60 * 1000);
@@ -317,7 +319,11 @@ app.whenReady().then(async () => {
   h('ai:available', async () => {
     const codex = findCodex();
     if (!codex) return { ok: false, why: 'Codex not found (comes with the ChatGPT app).' };
-    try { const s = await run(codex, ['login', 'status']); return { ok: /logged in/i.test(s), why: s.trim() }; }
+    try {
+      const s = await run(codex, ['login', 'status']);
+      if (!/chatgpt/i.test(s)) return { ok: false, why: 'Codex is not signed in with your ChatGPT account. Run: codex login' };
+      return { ok: true, why: s.trim() };
+    }
     catch (e) { return { ok: false, why: e.message }; }
   });
   h('ai:edit', (w, req) => aiEdit(w, req));
