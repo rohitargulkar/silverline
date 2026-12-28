@@ -12,6 +12,8 @@ import Foundation
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
+import CoreVideo
 
 func fail(_ msg: String) -> Never {
     FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
@@ -148,6 +150,45 @@ case "encode":
     CGImageDestinationAddImage(dst, cg, props as CFDictionary)
     if !CGImageDestinationFinalize(dst) { fail("write failed") }
     print("{\"ok\":true}")
+
+case "segment":
+    // segment <in.png> <out-prefix> <people|subject>
+    // On-device Apple Vision. Writes one grey PNG per found instance (<prefix>-0.png, -1.png, ...),
+    // same size as the input, and prints {"count":n}.
+    guard args.count >= 5 else { fail("usage: segment <in.png> <out-prefix> <people|subject>") }
+    let inURL = URL(fileURLWithPath: args[2])
+    guard let src = CGImageSourceCreateWithURL(inURL as CFURL, nil), let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { fail("cannot read image") }
+    let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+    let req: VNImageBasedRequest = args[4] == "people" ? VNGeneratePersonInstanceMaskRequest() : VNGenerateForegroundInstanceMaskRequest()
+    do { try handler.perform([req]) } catch { fail("vision: \(error.localizedDescription)") }
+    let ctx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
+    func writeMask(_ ci: CIImage, _ n: Int) {
+        guard let out = ctx.createCGImage(ci, from: ci.extent, format: .L8, colorSpace: CGColorSpaceCreateDeviceGray()) else { return }
+        let url = URL(fileURLWithPath: "\(args[3])-\(n).png")
+        guard let dst = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { fail("cannot write") }
+        CGImageDestinationAddImage(dst, out, nil)
+        if !CGImageDestinationFinalize(dst) { fail("write failed") }
+    }
+    guard let obs = req.results?.first as? VNInstanceMaskObservation, !obs.allInstances.isEmpty else {
+        // Small or far-away people: fall back to one mask of everyone.
+        if args[4] == "people" {
+            let pr = VNGeneratePersonSegmentationRequest(); pr.qualityLevel = .accurate; pr.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            try? handler.perform([pr])
+            if let pb = pr.results?.first?.pixelBuffer {
+                var ci = CIImage(cvPixelBuffer: pb)
+                ci = ci.transformed(by: CGAffineTransform(scaleX: CGFloat(cg.width) / ci.extent.width, y: CGFloat(cg.height) / ci.extent.height))
+                writeMask(ci, 0); print("{\"count\":1}"); exit(0)
+            }
+        }
+        print("{\"count\":0}"); exit(0)
+    }
+    var n = 0
+    for inst in obs.allInstances.sorted() {
+        guard let pb = try? obs.generateScaledMaskForImage(forInstances: IndexSet(integer: inst), from: handler) else { continue }
+        writeMask(CIImage(cvPixelBuffer: pb), n)
+        n += 1
+    }
+    print("{\"count\":\(n)}")
 
 default:
     fail("unknown command \(cmd)")

@@ -54,13 +54,15 @@ export function binarize(mask, reg, w, h) {
 }
 
 // Soft edge that fades INSIDE the brushed area and is exactly 0 outside it.
-export function featherMask(mask, reg, w, h) {
+// featherPx: how far in from the brush edge the fade reaches (region pixels); 0 = hard edge.
+export function featherMask(mask, reg, w, h, featherPx = 0.012 * Math.max(w, h)) {
   const hard = binarize(mask, reg, w, h);
-  const r = Math.max(2, Math.round(0.012 * Math.max(w, h)));
+  if (featherPx < 1) return hard;
+  const sigma = featherPx / 2;
   const blur = document.createElement('canvas'); blur.width = w; blur.height = h;
   const bx = blur.getContext('2d', { willReadFrequently: true });
   bx.fillStyle = '#000'; bx.fillRect(0, 0, w, h);
-  bx.filter = `blur(${r}px)`; bx.drawImage(hard, 0, 0); bx.filter = 'none';
+  bx.filter = `blur(${sigma}px)`; bx.drawImage(hard, 0, 0); bx.filter = 'none';
   const hd = hard.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
   const bd = bx.getImageData(0, 0, w, h);
   for (let i = 0; i < bd.data.length; i += 4) {

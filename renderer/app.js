@@ -2,7 +2,10 @@
 import { Pipeline } from './gl.js';
 import { defaults, clone, wbMultipliers, curveLUT, HSL_BANDS, PRESET_KEYS, BUILTIN_PRESETS } from './settings.js';
 import { maskBBox, chooseRegion, alignAndMatch, featherMask, binarize, canvasFromPixels, pngBase64, b64ToBlob } from './ai.js';
+import { analysisSize, rasterPolys, fieldFrom, fieldToCanvas, coverage, refine, pickInstances } from './masks.js';
+import { runAutoEdit } from './autoedit.js';
 
+import { icon } from './icons.js';
 const sl = window.sl;
 const $ = (s, el = document) => el.querySelector(s);
 const el = (tag, props = {}, ...kids) => {
@@ -22,7 +25,7 @@ const S = {
   state: null, folder: null, photos: [], cur: -1, selected: new Set(),
   module: 'library', libView: 'grid', filter: 'all',
   dev: null, tool: null, before: false, split: false, zoom: 'fit', pan: { x: 0, y: 0 },
-  presets: [], clipboard: null, brush: { size: 60, erase: false }, aiBusy: false, hslTab: 'hue',
+  presets: [], clipboard: null, brush: { size: 60, erase: false, feather: 30 }, aiBusy: false, aiJob: null, selMask: null, maskShow: true, hslTab: 'hue',
 };
 let pipeline, openToken = 0;
 const app = $('#app'), viewer = $('#viewer'), glCanvas = $('#gl'), overlay = $('#overlay');
@@ -31,7 +34,24 @@ const octx = overlay.getContext('2d');
 // ---------------- toast / status ----------------
 let toastTimer;
 function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms); }
-function status(msg) { $('#status').textContent = msg || ''; }
+let statusTimer;
+function status(msg) {
+  clearTimeout(statusTimer);
+  $('#status').textContent = msg || '';
+  if (msg && !msg.endsWith('…')) statusTimer = setTimeout(() => status(''), 4500);
+}
+// Background work (AI edits, mask finding) shown in the top bar; nothing else is blocked.
+function renderJobsPill() {
+  let p = $('#jobs');
+  if (!p) { p = el('div', { id: 'jobs' }); $('#status').after(p); }
+  const parts = [];
+  if (S.aiJob) parts.push(`AI edit on ${S.aiJob.name}`);
+  if (S.autoJob) parts.push(`Auto edit on ${S.autoJob.name}`);
+  for (const j of maskJobs) parts.push(`Finding ${j.label.toLowerCase()}`);
+  p.textContent = parts.length ? '● ' + parts.join(' · ') + '…' : '';
+  p.hidden = !parts.length;
+}
+const cleanErr = (e) => String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
 // ---------------- photos & library ----------------
 const thumbQueue = []; let thumbBusy = 0;
@@ -51,15 +71,25 @@ function pumpThumbs() {
 
 async function openFolder(folder) {
   S.folder = folder;
+  S.filter = 'all';
+  ++openToken;
+  S.dev = null;
+  S.tool = null;
+  viewer.classList.remove('tool-wb', 'tool-brush', 'zoomed');
+  S.before = S.split = false;
+  viewer.classList.remove('split');
   S.photos = folder ? await sl.listFolder(folder) : [];
   S.selected.clear();
   S.cur = S.photos.length ? 0 : -1;
   await sl.setState({ lastFolder: folder });
+  app.classList.toggle('no-photos', !S.photos.length);
+  if (!S.photos.length) setLibView('grid');
+  $('#empty-msg h1').textContent = folder ? 'No RAW photos in this folder' : 'Bring in your photos';
   renderLeft(); renderGrid(); renderStrip(); renderRight(); renderToolbar();
   $('#center').classList.toggle('empty', !S.photos.length);
   viewer.classList.toggle('empty', !S.photos.length);
   if (S.cur >= 0 && (S.module === 'develop' || S.libView === 'loupe')) openPhoto(S.cur);
-  status(folder ? `${folder.split('/').pop()} — ${S.photos.length} photos` : '');
+  if (S.module === 'library' && S.libView === 'grid') status('');
 }
 
 async function importFolder() {
@@ -103,6 +133,10 @@ const flagHTML = (f) => (f === 1 ? '<span class="flag-pick">⚑</span>' : f === 
 
 function renderGrid() {
   const g = $('#grid'); g.innerHTML = '';
+  if (S.photos.length && !visible().length) {
+    g.append(el('div', { class: 'no-results' }, 'No photos match this filter.',
+      el('button', { onclick: () => filterBy('all') }, 'Show All Photos')));
+  }
   for (const { ph, i } of visible()) {
     const img = el('img', { 'data-file': ph.file, draggable: 'false' });
     const cell = el('div', { class: 'cell' + (i === S.cur ? ' cur' : '') + (S.selected.has(i) ? ' sel' : '') + (ph.flag === -1 ? ' rejected' : ''), 'data-i': i },
@@ -144,7 +178,7 @@ function selectPhoto(i, e) {
   else if (e && e.shiftKey && S.cur >= 0) { const [a, b] = [Math.min(S.cur, i), Math.max(S.cur, i)]; S.selected.clear(); for (let k = a; k <= b; k++) S.selected.add(k); }
   else { S.selected.clear(); S.selected.add(i); }
   const changed = S.cur !== i; S.cur = i;
-  markSelection(); renderRight();
+  markSelection(); renderRight(); renderToolbar();
   if (changed && (S.module === 'develop' || S.libView === 'loupe')) openPhoto(i);
 }
 
@@ -157,22 +191,45 @@ function step(d) {
 async function setRating(n) { for (const i of targets()) { S.photos[i].rating = n; await sl.writeSidecar(S.photos[i].file, { rating: n }); } refreshMarks(); toast(n ? `Rated ${'★'.repeat(n)}` : 'Rating cleared', 900); }
 async function setFlag(f) { for (const i of targets()) { S.photos[i].flag = f; await sl.writeSidecar(S.photos[i].file, { flag: f }); } refreshMarks(); toast(f === 1 ? 'Flagged as pick' : f === -1 ? 'Rejected' : 'Unflagged', 900); }
 function targets() { return S.module === 'library' && S.selected.size > 1 ? [...S.selected] : (S.cur >= 0 ? [S.cur] : []); }
-function refreshMarks() { renderGrid(); renderStrip(); renderRight(); }
+function refreshMarks() {
+  if (S.module === 'library') {
+    if (S.cur >= 0 && S.filter !== 'all' && !visible().some(x => x.i === S.cur)) return filterBy(S.filter);
+    renderLeft(); renderRight();
+  }
+  renderGrid(); renderStrip(); renderToolbar();
+}
+
+function filterBy(value) {
+  S.filter = value;
+  const matches = visible();
+  if (!matches.some(x => x.i === S.cur)) {
+    S.selected.clear();
+    if (matches.length) selectPhoto(matches[0].i);
+    else { S.cur = -1; setLibView('grid'); }
+  } else {
+    const keep = new Set(matches.map(x => x.i));
+    S.selected = new Set([...S.selected].filter(i => keep.has(i)));
+  }
+  refreshMarks();
+}
 
 // ---------------- modules ----------------
 function setModule(m) {
-  if (m === 'develop' && S.cur < 0) return toast('Import a folder first');
+  if (m === 'develop' && S.cur < 0) return toast('Select a photo first');
   S.module = m;
   app.classList.toggle('mod-library', m === 'library');
   app.classList.toggle('mod-develop', m === 'develop');
   document.querySelectorAll('#modules button').forEach((b) => b.classList.toggle('on', b.dataset.mod === m));
-  if (m === 'library') { setTool(null); app.classList.toggle('lib-grid', S.libView === 'grid'); }
+  if (m === 'library') {
+    if (S.filter !== 'all' && !visible().some(x => x.i === S.cur)) S.filter = 'all';
+    setTool(null); app.classList.toggle('lib-grid', S.libView === 'grid'); }
   else app.classList.remove('lib-grid');
   renderLeft(); renderRight(); renderToolbar();
   if ((m === 'develop' || S.libView === 'loupe') && S.cur >= 0 && (!S.dev || S.dev.file !== S.photos[S.cur].file)) openPhoto(S.cur);
   resize();
 }
 function setLibView(v) {
+  if (v === 'loupe' && S.cur < 0) return;
   S.libView = v;
   if (S.module !== 'library') setModule('library');
   app.classList.toggle('lib-grid', v === 'grid');
@@ -187,6 +244,7 @@ function mergeSettings(base, saved) {
   s.hsl = { ...base.hsl, ...(saved.hsl || {}) };
   s.crop = { ...base.crop, ...(saved.crop || {}) };
   s.layers = saved.layers || [];
+  s.masks = saved.masks || [];
   return s;
 }
 
@@ -207,10 +265,12 @@ async function openPhoto(i) {
     await loadPreview(token);
     if (token !== openToken) return;
     await ensureLayers(settings.layers);
+    await ensureLocalMasks(settings.masks);
+    if (!settings.masks.some((m) => m.id === S.selMask)) S.selMask = null;
     resetMask();
     renderLeft(); renderRight(); renderToolbar();
     requestRender();
-    status(`${ph.name}  ·  ${describe(info)}`);
+    status('');
   } catch (e) {
     status(''); toast('Could not open: ' + e.message, 5000);
   }
@@ -254,6 +314,13 @@ async function ensureFull() {
 async function loadImageBitmap(path) {
   const r = await fetch(sl.fileURL(path));
   return createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+}
+async function ensureLocalMasks(masks) {
+  for (const m of masks || []) {
+    if (pipeline.hasLocalMask(m.id)) continue;
+    try { pipeline.setLocalMask(m.id, await loadImageBitmap(m.file)); }
+    catch { toast('A mask file is missing: ' + m.label); }
+  }
 }
 async function ensureLayers(layers) {
   for (const l of layers || []) {
@@ -305,6 +372,10 @@ async function gotoHistory(i) {
 async function afterSettingsReplaced() {
   syncControls(); requestRender();
   await ensureLayers(S.dev.settings.layers); pipeline.invalidateComposite();
+  S.dev.settings.masks ??= [];
+  await ensureLocalMasks(S.dev.settings.masks);
+  if (!S.dev.settings.masks.some((m) => m.id === S.selMask)) S.selMask = null;
+  renderMasksPanel();
   const key = `${S.dev.settings.lumaNR}|${S.dev.settings.colorNR}`;
   if (key !== S.dev.nrKey) { await loadPreview(); S.dev.fullKey = null; }
   renderAiLayers(); requestRender();
@@ -356,8 +427,8 @@ function draw() {
   const kind = S.zoom === '1:1' && pipeline.src.full && S.tool !== 'crop' ? 'full' : 'preview';
   const src = pipeline.src[kind];
   const sharpenScale = Math.max(1, (viewCrop().w * src.w) / r.w);
-  const o = { kind, settings: d.settings, info: d.info, imgRect: r, cropOverride: S.tool === 'crop' ? viewCrop() : null,
-    showMask: S.tool === 'brush' || S.maskDirty, sharpenScale, before: S.before && !S.split, split: S.split ? 0.5 : null };
+  const o = { kind, bg: [0.082, 0.082, 0.09], settings: d.settings, info: d.info, imgRect: r, cropOverride: S.tool === 'crop' ? viewCrop() : null,
+    showMask: S.tool === 'brush' || S.maskDirty, showLocal: S.maskShow && S.tool !== 'brush' ? S.selMask : null, sharpenScale, before: S.before && !S.split, split: S.split ? 0.5 : null };
   pipeline.render(o);
   drawOverlay(r);
   clearTimeout(histTimer);
@@ -389,6 +460,11 @@ function drawOverlay(r) {
     octx.beginPath(); octx.arc(pointer.x, pointer.y, S.brush.size * dpr / 2, 0, Math.PI * 2); octx.stroke();
     octx.strokeStyle = '#000'; octx.lineWidth = 1 * dpr;
     octx.beginPath(); octx.arc(pointer.x, pointer.y, S.brush.size * dpr / 2 + 1.5 * dpr, 0, Math.PI * 2); octx.stroke();
+    if (S.brush.feather > 0) { // inner ring: where the soft edge ends
+      octx.setLineDash([4 * dpr, 4 * dpr]); octx.strokeStyle = 'rgba(255,255,255,0.8)';
+      octx.beginPath(); octx.arc(pointer.x, pointer.y, Math.max(1, S.brush.size * dpr / 2 * (1 - S.brush.feather / 100)), 0, Math.PI * 2); octx.stroke();
+      octx.setLineDash([]);
+    }
   }
 }
 
@@ -554,6 +630,14 @@ function setTool(t) {
   viewer.classList.toggle('tool-wb', t === 'wb');
   if (t === 'brush' && S.module !== 'develop') setModule('develop');
   renderToolbar(); requestRender();
+  if (t) {
+    app.classList.remove('hide-sides');
+    const section = $('#right [data-panel="' + ({brush:'ai',crop:'crop',wb:'basic'})[t] + '"]');
+    if (section) {
+      if (section.classList.contains('closed')) section.querySelector('h3').click();
+      section.scrollIntoView({ block:'nearest' });
+    }
+  }
   document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
 }
 
@@ -566,7 +650,9 @@ function panel(title, build, { id, open = true, right } = {}) {
   const key = 'panel:' + (id || title);
   const stored = localStorage.getItem(key);
   const p = el('section', { class: 'panel' + ((stored ? stored === 'closed' : !open) ? ' closed' : '') });
-  const h = el('h3', {}, title, right ? el('span', { class: 'right' }, right) : null);
+  p.dataset.panel = id || title;
+  const symbol = { Folders:'folder', Filter:'filter', Metadata:'info', Rating:'star', presets:'presets', history:'clock', hist:'hist', masks:'effects', basic:'develop', curve:'curve', hsl:'presets', detail:'detail', effects:'effects', crop:'crop', ai:'sparkle' }[p.dataset.panel];
+  const h = el('h3', {}, symbol ? icon(symbol) : null, title, right ? el('span', { class: 'right' }, right) : null);
   h.addEventListener('click', (e) => { if (e.target.closest('button')) return; p.classList.toggle('closed'); localStorage.setItem(key, p.classList.contains('closed') ? 'closed' : 'open'); });
   const body = el('div', { class: 'body' });
   p.append(h, body); build(body);
@@ -586,16 +672,23 @@ function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigne
   const range = scale ? el('input', { type: 'range', min: 0, max: 1000, step: 1 }) : el('input', { type: 'range', min, max, step });
   const num = el('input', { type: 'text' });
   const lab = el('label', { title: 'Double-click to reset' }, label);
+  range.setAttribute('aria-label', label);
+  num.setAttribute('aria-label', label + ' value');
   const row = el('div', { class: 'sl ' + cls }, lab, range, num);
   if (track) row.style.setProperty('--trk', track);
   const get = () => getPath(S.dev.settings, k);
-  const show = () => { const v = S.dev ? get() : 0; range.value = scale ? scale.toPos(clamp(+v || min, min, max)) : v; num.value = fmt(+(+v).toFixed(step < 1 ? 2 : 0)); };
+  const show = () => { const v = S.dev ? get() : 0; range.value = scale ? scale.toPos(clamp(+v || min, min, max)) : v; num.value = fmt(+(+v).toFixed(step < 1 ? 2 : 0));
+    const pct = 100 * (range.value - range.min) / (range.max - range.min);
+    const origin = min < 0 ? 50 : 0;
+    row.style.setProperty('--start', Math.min(origin, pct) + '%');
+    row.style.setProperty('--end', Math.max(origin, pct) + '%');
+    row.classList.toggle('adjusted', !!S.dev && (getPath(S.dev.base, k) ?? 0) !== v); };
   const set = (v) => { setPath(S.dev.settings, k, clamp(+v, min, max)); show(); requestRender(); };
   const done = () => { commit(`${label} ${fmt(+(+get()).toFixed(step < 1 ? 2 : 0))}`); onDone && onDone(); };
   range.addEventListener('input', () => S.dev && set(scale ? scale.fromPos(+range.value) : range.value));
   range.addEventListener('change', () => S.dev && done());
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = parseFloat(num.value); if (!isNaN(v)) { set(v); done(); } num.blur(); } if (e.key === 'Escape') { show(); num.blur(); } });
-  lab.addEventListener('dblclick', () => { if (!S.dev) return; set(getPath(S.dev.base, k)); done(); });
+  lab.addEventListener('dblclick', () => { if (!S.dev) return; set(getPath(S.dev.base, k) ?? 0); done(); });
   sliders.push(show); parent.append(row); show();
   return row;
 }
@@ -603,22 +696,30 @@ function syncControls() { sliders.forEach((f) => f()); drawCurve(); }
 
 let histCanvas, histInfo, curveCanvas;
 function renderLeft() {
+  previewObserver.disconnect();
   const L = $('#left'); L.innerHTML = '';
   if (S.module === 'library') {
     L.append(panel('Folders', (b) => {
       const list = el('div', { class: 'list' });
       for (const f of S.state.folders) {
         list.append(el('div', { class: 'item' + (f === S.folder ? ' on' : ''), title: f, onclick: (e) => { if (!e.target.classList.contains('x')) openFolder(f); } },
-          el('span', {}, '▤'), el('span', { class: 'grow' }, f.split('/').pop()),
+          icon('folder'), el('span', { class: 'grow' }, f.split('/').pop()),
           el('span', { class: 'x', title: 'Remove from library (files stay on disk)', onclick: async () => { S.state = await sl.removeFolder(f); if (f === S.folder) openFolder(S.state.lastFolder); else renderLeft(); } }, '✕')));
       }
       if (!S.state.folders.length) list.append(el('div', { class: 'hint' }, 'No folders yet.'));
-      b.append(list, el('div', { class: 'row' }, el('button', { onclick: importFolder }, 'Import Folder…')));
+      b.append(list, el('div', { class: 'row' }, el('button', { class:'add-folder', onclick: importFolder }, icon('plus', 15), 'Add Folder…')));
     }));
     L.append(panel('Filter', (b) => {
-      const sel = el('select', { onchange: () => { S.filter = sel.value; renderGrid(); renderStrip(); } });
-      for (const [v, t] of [['all', 'All photos'], ['picked', 'Picked'], ['unflagged', 'Unflagged'], ['rejected', 'Rejected'], ['r1', '★ and up'], ['r2', '★★ and up'], ['r3', '★★★ and up'], ['r4', '★★★★ and up'], ['r5', '★★★★★']]) sel.append(el('option', { value: v }, t));
-      sel.value = S.filter; b.append(sel);
+      const list = el('div', { class: 'list' });
+      for (const [value, label, symbol, flag] of [['all','All Photos','loupe'], ['picked','Picked','flag',1], ['unflagged','Unflagged','unflagged',0], ['rejected','Rejected','rejected',-1]]) {
+        const count = flag == null ? S.photos.length : S.photos.filter(ph => ph.flag === flag).length;
+        list.append(el('button', { class: 'item' + (S.filter === value ? ' on' : ''), onclick: () => filterBy(value) },
+          icon(symbol), el('span', {class:'grow'}, label), el('span', {class:'count'}, count)));
+      }
+      const rating = el('select', { 'aria-label':'Rating filter', onchange: () => filterBy(rating.value) }, el('option',{value:'all'},'Any rating'));
+      for (let n=1; n<=5; n++) rating.append(el('option',{value:'r'+n}, '★'.repeat(n) + (n<5 ? ' and up' : '')));
+      rating.value = /^r[1-5]$/.test(S.filter) ? S.filter : 'all';
+      b.append(list, el('div',{class:'sub'},'Star rating'), rating);
     }));
     return;
   }
@@ -627,9 +728,11 @@ function renderLeft() {
     const list = el('div', { class: 'list' });
     const all = [...BUILTIN_PRESETS, ...S.presets];
     for (const p of all) {
-      list.append(el('div', { class: 'item', onclick: (e) => { if (!e.target.classList.contains('x')) applyPreset(p); } },
-        el('span', { class: 'grow' }, p.name), p.builtin ? el('span', { class: 'ai-note' }, 'built-in') :
+      const preview = el('span', { class:'swatch' });
+      list.append(el('div', { class: 'item preset', onclick: (e) => { if (!e.target.classList.contains('x')) applyPreset(p); } },
+        preview, el('span', { class: 'grow' }, p.name), p.builtin ? null :
           el('span', { class: 'x', title: 'Delete preset', onclick: async () => { S.presets = S.presets.filter((q) => q !== p); await sl.setPresets(S.presets); renderLeft(); } }, '✕')));
+      previewPreset(preview, p);
     }
     const name = el('input', { type: 'text', placeholder: 'New preset name', style: 'flex:1' });
     const add = () => { const n = name.value.trim(); if (!n || !S.dev) return; const s = {}; for (const k of PRESET_KEYS) s[k] = clone(S.dev.settings[k]); S.presets.push({ name: n, settings: s }); sl.setPresets(S.presets); renderLeft(); toast(`Saved preset “${n}”`); };
@@ -644,32 +747,68 @@ function renderHistory() {
   const h = $('#history'); if (!h || !S.dev) return;
   h.innerHTML = '';
   const d = S.dev;
+  for (const item of document.querySelectorAll('.preset')) {
+    item.classList.toggle('on', d.history[d.hIndex]?.label === 'Preset: ' + $('.grow', item).textContent);
+  }
+  updateUndo();
   for (let i = d.history.length - 1; i >= 0; i--) {
     h.append(el('div', { class: 'item' + (i === d.hIndex ? ' on' : '') + (i > d.hIndex ? ' future' : ''), onclick: () => gotoHistory(i) }, el('span', { class: 'grow' }, d.history[i].label)));
   }
 }
 
+function presetSettings(d, p) {
+  const settings = { ...d.settings };
+  for (const k of PRESET_KEYS) settings[k] = clone(p.settings[k] ?? d.base[k]);
+  settings.hsl = { ...clone(d.base.hsl), ...(p.settings.hsl ? clone(p.settings.hsl) : {}) };
+  return settings;
+}
+
+// Draw only visible presets. Each preview uses the same pipeline as the editor.
+const previewObserver = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting || !target.isConnected) continue;
+    previewObserver.unobserve(target);
+    const d = S.dev;
+    if (!d?.previewSize || !pipeline.src.preview || d.file !== S.photos[S.cur]?.file) continue;
+    const settings = presetSettings(d, target.preset);
+    const ratio = d.previewSize.w * settings.crop.w / (d.previewSize.h * settings.crop.h);
+    const w = Math.max(1, Math.round(144 * Math.min(1, ratio)));
+    const h = Math.max(1, Math.round(144 / Math.max(1, ratio)));
+    const pixels = pipeline.renderOffscreen({kind:'preview', settings, info:d.info}, w, h, 8);
+    target.replaceChildren(canvasFromPixels(pixels, w, h));
+  }
+});
+function previewPreset(target, preset) {
+  target.preset = preset;
+  previewObserver.observe(target);
+}
+
 function applyPreset(p) {
   if (!S.dev) return;
-  const base = S.dev.base;
-  for (const k of PRESET_KEYS) S.dev.settings[k] = clone(p.settings[k] ?? base[k]);
-  S.dev.settings.hsl = { ...clone(base.hsl), ...(p.settings.hsl ? clone(p.settings.hsl) : {}) };
+  Object.assign(S.dev.settings, presetSettings(S.dev, p));
   syncControls(); requestRender(); commit('Preset: ' + p.name);
 }
 
 function renderRight() {
-  const R = $('#right'); R.innerHTML = ''; sliders.length = 0;
+  const R = $('#right'); R.innerHTML = ''; sliders.length = 0; maskSliderRange = null;
   if (S.module === 'library') {
     const ph = S.photos[S.cur];
-    R.append(panel('Quick Develop', (b) => {
-      if (!ph) return b.append(el('div', { class: 'hint' }, 'No photo selected.'));
-      const stars = el('div', { class: 'row stars-row' }, el('label', {}, 'Rating'));
-      for (let n = 0; n <= 5; n++) stars.append(el('button', { class: ph.rating === n ? 'on' : '', onclick: () => setRating(n) }, n ? '★'.repeat(n) : '–'));
-      const flags = el('div', { class: 'row' }, el('label', {}, 'Flag'),
-        el('button', { class: ph.flag === 1 ? 'on' : '', onclick: () => setFlag(1) }, 'Pick (P)'),
-        el('button', { class: ph.flag === -1 ? 'on' : '', onclick: () => setFlag(-1) }, 'Reject (X)'),
-        el('button', { onclick: () => setFlag(0) }, 'Clear (U)'));
-      b.append(stars, flags, el('div', { class: 'row' }, el('button', { class: 'primary', onclick: () => setModule('develop') }, 'Edit in Develop (D)'), el('button', { onclick: openExport }, 'Export…')));
+    if (!ph) return;
+    const preview = el('img', { 'data-file': ph.file, draggable:'false', alt:ph.name });
+    R.append(el('div', {class:'photo-summary'}, el('button',{title:'Open in Loupe', onclick:()=>setLibView('loupe')}, preview),
+      el('strong',{}, ph.name), el('span',{}, S.selected.size > 1 ? S.selected.size + ' selected' : ph.edited ? 'Edited' : 'Original')));
+    queueThumb(ph, preview);
+    R.append(panel('Rating', (b) => {
+      const stars = el('div', { class:'stars-row' });
+      for (let n=1; n<=5; n++) {
+        stars.append(el('button', { class:n<=ph.rating?'rated':'', title: n===ph.rating ? 'Clear rating' : 'Rate '+n+' out of 5',
+          onclick:()=>setRating(n===ph.rating?0:n) }, icon('star',21)));
+      }
+      const flags = el('div', {class:'tabs'});
+      for (const [f,label] of [[1,'Pick'],[0,'None'],[-1,'Reject']]) {
+        flags.append(el('button', { class:ph.flag===f?'on':'', onclick:()=>setFlag(f) }, label));
+      }
+      b.append(stars, flags, el('button', { class:'edit-photo', onclick:()=>setModule('develop') }, icon('develop',15),'Edit in Develop'));
     }));
     R.append(panel('Metadata', (b) => {
       if (!ph) return;
@@ -688,9 +827,10 @@ function renderRight() {
     histInfo = el('div', { class: 'histinfo' });
     b.append(histCanvas, histInfo);
   }, { id: 'hist' }));
-  R.append(panel('Basic', (b) => {
+  R.append(panel('Auto Edit', buildAutoPanel, { id: 'auto' }));
+  R.append(panel('Adjustments', (b) => {
     b.append(el('div', { class: 'row' }, el('span', { class: 'sub', style: 'margin:0;flex:1' }, 'White Balance'),
-      el('button', { 'data-tool': 'wb', class: S.tool === 'wb' ? 'on' : '', title: 'White balance picker (W)', onclick: () => setTool('wb') }, '◎ Pick'),
+      el('button', { 'data-tool': 'wb', class: S.tool === 'wb' ? 'on' : '', title: 'White balance picker (W)', onclick: () => setTool('wb') }, icon('wb',14)),
       el('button', { onclick: () => { S.dev.settings.temp = S.dev.base.temp; S.dev.settings.tint = S.dev.base.tint; syncControls(); requestRender(); commit('White Balance: As Shot'); } }, 'As Shot')));
     slider(b, { k: 'temp', label: 'Temp', min: 2000, max: 50000, step: 50, cls: 'wb-temp', fmt: (v) => String(v), scale: tempScale });
     slider(b, { k: 'tint', label: 'Tint', min: -150, max: 150, cls: 'wb-tint' });
@@ -702,6 +842,7 @@ function renderRight() {
     slider(b, { k: 'whites', label: 'Whites', min: -100, max: 100 });
     slider(b, { k: 'blacks', label: 'Blacks', min: -100, max: 100 });
     b.append(el('div', { class: 'sub' }, 'Presence'));
+    slider(b, { k: 'clarity', label: 'Clarity', min: -100, max: 100 });
     slider(b, { k: 'vibrance', label: 'Vibrance', min: -100, max: 100 });
     slider(b, { k: 'saturation', label: 'Saturation', min: -100, max: 100 });
   }, { id: 'basic', right: el('button', { title: 'Reset all settings (⇧⌘R)', onclick: resetAll }, 'Reset') }));
@@ -730,7 +871,7 @@ function renderRight() {
     b.append(el('div', { class: 'sub', style: 'margin-top:0' }, 'Sharpening'));
     slider(b, { k: 'sharpen', label: 'Amount', min: 0, max: 150, fmt: String });
     b.append(el('div', { class: 'sub' }, 'Noise Reduction'));
-    const redecode = async () => { status('Applying noise reduction…'); await loadPreview(); S.dev.fullKey = null; requestRender(); status(`${S.dev.photo.name}  ·  ${describe(S.dev.info)}`); };
+    const redecode = async () => { status('Applying noise reduction…'); await loadPreview(); S.dev.fullKey = null; requestRender(); status(''); };
     slider(b, { k: 'lumaNR', label: 'Luminance', min: 0, max: 100, fmt: String, onDone: redecode });
     slider(b, { k: 'colorNR', label: 'Color', min: 0, max: 100, fmt: String, onDone: redecode });
   }, { id: 'detail', open: false }));
@@ -739,18 +880,20 @@ function renderRight() {
     const asp = el('select', { onchange: () => { S.dev.settings.crop.aspect = asp.value; S.dev.settings.crop = applyAspect(S.dev.settings.crop); requestRender(); commit('Crop ratio ' + asp.value); } });
     for (const k of Object.keys(ASPECTS)) asp.append(el('option', { value: k }, k === 'original' ? 'As shot' : k === 'free' ? 'Free' : k));
     asp.value = S.dev?.settings.crop.aspect || 'original';
-    b.append(el('div', { class: 'row' }, el('button', { 'data-tool': 'crop', class: S.tool === 'crop' ? 'on' : '', onclick: () => setTool('crop') }, '⛶ Crop (R)'), el('label', {}, 'Aspect'), asp,
+    b.append(el('div', { class: 'row' }, el('button', { 'data-tool': 'crop', class: S.tool === 'crop' ? 'on' : '', onclick: () => setTool('crop') }, icon('crop',14), 'Crop'), el('label', {}, 'Aspect'), asp,
       el('button', { onclick: () => { S.dev.settings.crop = { x: 0, y: 0, w: 1, h: 1, angle: 0, aspect: 'original' }; asp.value = 'original'; syncControls(); requestRender(); commit('Reset crop'); } }, 'Reset')));
     const angle = slider(b, { k: 'crop.angle', label: 'Angle', min: -45, max: 45, step: 0.1, fmt: (v) => v.toFixed(1) + '°' });
     angle.querySelector('input[type=range]').addEventListener('input', () => { S.dev.settings.crop = shrinkToFit(S.dev.settings.crop); requestRender(); });
   }, { id: 'crop', open: false }));
+  R.append(panel('Masks', (b) => { masksBodyEl = b; }, { id: 'masks' }));
+  renderMasksPanel();
   R.append(panel('AI Object Edit', buildAiPanel, { id: 'ai' }));
   syncControls();
 }
 
 function resetAll() {
   if (!S.dev) return;
-  S.dev.settings = { ...clone(S.dev.base), layers: S.dev.settings.layers.map((l) => ({ ...l, enabled: false })) };
+  S.dev.settings = { ...clone(S.dev.base), layers: S.dev.settings.layers.map((l) => ({ ...l, enabled: false })), masks: [] };
   afterSettingsReplaced(); commit('Reset all');
 }
 
@@ -822,16 +965,21 @@ function buildAiPanel(b) {
   aiLayersEl = el('div', { class: 'list' });
   const size = el('input', { type: 'range', min: 5, max: 400, value: S.brush.size });
   size.addEventListener('input', () => { S.brush.size = +size.value; requestRender(); });
+  const feather = el('input', { type: 'range', min: 0, max: 100, value: S.brush.feather });
+  const featherV = el('span', { class: 'info' }, S.brush.feather + '%');
+  feather.addEventListener('input', () => { S.brush.feather = +feather.value; featherV.textContent = feather.value + '%'; requestRender(); });
   b.append(
     el('div', { class: 'hint' }, '1. Brush over the object and the space it should grow into. Hold ⌥ to erase.'),
-    el('div', { class: 'row' }, el('button', { 'data-tool': 'brush', class: S.tool === 'brush' ? 'on' : '', onclick: () => setTool('brush') }, '✎ Brush (B)'),
+    el('div', { class: 'row' }, el('button', { 'data-tool': 'brush', class: S.tool === 'brush' ? 'on' : '', onclick: () => setTool('brush') }, 'Brush'),
       el('label', {}, 'Size'), size, el('button', { onclick: () => { resetMask(); requestRender(); } }, 'Clear')),
+    el('div', { class: 'row', title: 'How soft the edge of the AI change is. The dashed ring shows where the soft edge ends. The change never spreads outside what you brushed.' },
+      el('label', {}, 'Feather'), feather, featherV),
     el('div', { class: 'hint' }, '2. Say what to change:'), aiPrompt,
     el('div', { class: 'row' }, aiGenBtn, aiCancelBtn),
     aiStatusEl,
     el('div', { class: 'ai-note' }, 'Sends only the area around your brush (plus a small copy of the whole photo for context) to ChatGPT through Codex. Uses your ChatGPT plan, no API key. Everything outside the brushed area stays pixel-for-pixel the same.'),
     el('div', { class: 'sub' }, 'AI layers'), aiLayersEl);
-  renderAiLayers();
+  renderAiLayers(); updateAiButtons();
   sl.aiAvailable().then((r) => { if (!r.ok) aiStatusEl.textContent = 'AI is off: ' + r.why; }).catch(() => {});
 }
 function renderAiLayers() {
@@ -846,17 +994,42 @@ function renderAiLayers() {
       el('span', { class: 'x', title: 'Remove layer', onclick: () => { layers.splice(i, 1); pipeline.invalidateComposite(); renderAiLayers(); requestRender(); commit('Remove AI layer'); } }, '✕')));
   });
 }
-sl.onAiProgress((m) => { if (aiStatusEl) aiStatusEl.textContent = m; status(m); });
+sl.onAiProgress((m) => { if (aiStatusEl) aiStatusEl.textContent = m + ' You can keep editing.'; });
+function updateAiButtons() {
+  if (!aiGenBtn) return;
+  aiGenBtn.disabled = !!S.aiBusy; aiGenBtn.textContent = S.aiBusy ? 'Running…' : 'Generate';
+  aiCancelBtn.style.display = S.aiBusy ? '' : 'none';
+  if (S.aiBusy && S.aiJob) aiStatusEl.textContent = `Working on "${S.aiJob.prompt.slice(0, 40)}" (${S.aiJob.name}) in the background. You can keep editing.`;
+}
+// Brush radius in preview pixels at the current zoom.
+function brushRadiusPreview() {
+  const ps = S.dev.previewSize, r = imgRect();
+  return ((S.brush.size * (window.devicePixelRatio || 1)) / 2) * ((viewCrop().w * ps.w) / r.w);
+}
+// Add a finished AI layer or mask to a photo that is no longer open (straight into its sidecar).
+async function appendToSidecar(file, key, item, label) {
+  const [side, info] = await Promise.all([sl.readSidecar(file), sl.info(file)]);
+  const settings = mergeSettings(defaults(info), side.settings || {});
+  settings[key].push(item);
+  const hist = Array.isArray(side.history) && side.history.length ? side.history.slice(0, (Number.isInteger(side.hIndex) ? side.hIndex : side.history.length - 1) + 1) : [{ label: 'Import', settings: mergeSettings(defaults(info), {}) }];
+  hist.push({ label, settings: clone(settings) });
+  await sl.writeSidecar(file, { settings, history: hist, hIndex: hist.length - 1 });
+  const ph = S.photos.find((p) => p.file === file); if (ph) ph.edited = true;
+}
 
 async function aiGenerate() {
-  const d = S.dev; if (!d || S.aiBusy) return;
+  const d = S.dev; if (!d) return;
+  if (S.aiBusy) return toast('An AI edit is already running. Keep editing; it finishes on its own.');
   const prompt = aiPrompt.value.trim();
   if (!prompt) return toast('Type what to change first');
   const bb = maskBBox(maskCanvas);
   if (!bb) return toast('Brush over the object first (B)');
-  S.aiBusy = true; aiGenBtn.disabled = true; aiCancelBtn.style.display = ''; aiStatusEl.textContent = 'Preparing…';
+  const file = d.file, name = d.photo.name;
+  S.aiBusy = true; S.aiJob = { file, name, prompt }; updateAiButtons(); renderJobsPill();
+  aiStatusEl.textContent = 'Preparing…';
   const t0 = performance.now();
   try {
+    // Everything that needs the brush and the open photo happens now, up front.
     const PW = maskCanvas.width, PH = maskCanvas.height;
     const reg = chooseRegion(bb, PW, PH); // preview px
     const rect = { x: reg.x / PW, y: reg.y / PH, w: reg.w / PW, h: reg.h / PH };
@@ -869,56 +1042,315 @@ async function aiGenerate() {
     const ck = Math.min(1, 1024 / Math.max(PW, PH)), cw = Math.round(PW * ck), ch = Math.round(PH * ck);
     const ctxImg = canvasFromPixels(pipeline.renderOffscreen({ kind: 'preview', settings: d.settings, info: d.info, neutral: true, cropOverride: { x: 0, y: 0, w: 1, h: 1, angle: 0 } }, cw, ch, 8), cw, ch);
     const cc = ctxImg.getContext('2d'); cc.strokeStyle = '#ff2020'; cc.lineWidth = 3; cc.strokeRect(rect.x * cw, rect.y * ch, rect.w * cw, rect.h * ch);
+    const feather = S.brush.feather;
+    const M = featherMask(maskCanvas, reg, regW, regH, (feather / 100) * brushRadiusPreview() * (regW / reg.w));
+    // The brush is handed over: clear it so you can keep working while ChatGPT runs.
+    resetMask(); if (S.tool === 'brush') setTool(null); requestRender();
+    updateAiButtons();
 
     const res = await sl.aiEdit({ contextPng: pngBase64(ctxImg), cropPng: pngBase64(crop), maskPng: pngBase64(maskSend), prompt });
-    aiStatusEl.textContent = 'Blending the result in…';
     const bmp = await createImageBitmap(b64ToBlob(res.png, 'image/png'), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const fixed = alignAndMatch(crop, bmp, maskSend);
-    // layer image at full resolution of the region
     const L = document.createElement('canvas'); L.width = regW; L.height = regH;
     const lc = L.getContext('2d'); lc.imageSmoothingQuality = 'high'; lc.drawImage(fixed.canvas, 0, 0, regW, regH);
-    const M = featherMask(maskCanvas, reg, regW, regH);
     const id = 'ai-' + Date.now().toString(36);
-    const saved = await sl.saveLayer(d.file, id, pngBase64(L), pngBase64(M));
-    pipeline.setLayerTextures(id, L, M);
-    d.settings.layers.push({ id, rect, prompt, enabled: true, image: saved.image, mask: saved.mask, created: new Date().toISOString(), shift: [fixed.dx, fixed.dy], gain: fixed.gain });
-    resetMask(); setTool(null);
-    commit('AI: ' + prompt.slice(0, 40));
-    renderAiLayers(); requestRender();
-    aiStatusEl.textContent = `Done in ${Math.round((performance.now() - t0) / 1000)} s. Toggle it under AI layers.`;
-    status(`${d.photo.name}  ·  ${describe(d.info)}`);
+    const saved = await sl.saveLayer(file, id, pngBase64(L), pngBase64(M));
+    const layer = { id, rect, prompt, enabled: true, image: saved.image, mask: saved.mask, feather, created: new Date().toISOString(), shift: [fixed.dx, fixed.dy], gain: fixed.gain };
+    const secs = Math.round((performance.now() - t0) / 1000);
+    if (S.dev && S.dev.file === file) {
+      pipeline.setLayerTextures(id, L, M);
+      S.dev.settings.layers.push(layer);
+      commit('AI: ' + prompt.slice(0, 40));
+      renderAiLayers(); requestRender();
+      toast(`AI edit done in ${secs} s`);
+    } else {
+      await appendToSidecar(file, 'layers', layer, 'AI: ' + prompt.slice(0, 40));
+      toast(`AI edit on ${name} done in ${secs} s. Open it to see.`, 5000);
+    }
+    S.aiBusy = false; S.aiJob = null; updateAiButtons();
+    if (aiStatusEl) aiStatusEl.textContent = `Done in ${secs} s. Toggle it under AI layers.`;
   } catch (e) {
-    aiStatusEl.textContent = e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-    status('');
+    S.aiBusy = false; S.aiJob = null; updateAiButtons();
+    if (aiStatusEl) aiStatusEl.textContent = cleanErr(e);
+    toast('AI edit stopped: ' + cleanErr(e), 5000);
   } finally {
-    S.aiBusy = false; aiGenBtn.disabled = false; aiCancelBtn.style.display = 'none';
+    S.aiBusy = false; S.aiJob = null; updateAiButtons(); renderJobsPill();
   }
 }
 
+// ---------------- masks (local adjustments) ----------------
+const LANDSCAPE = { mountains: 'Mountains', water: 'Water', vegetation: 'Vegetation', ground: 'Ground', architecture: 'Architecture', 'natural-ground': 'Natural ground' };
+const MASK_ADJ = [['exposure', 'Exposure', -4, 4, 0.05, (v) => (v > 0 ? '+' : '') + v.toFixed(2)], ['contrast', 'Contrast', -100, 100, 1], ['highlights', 'Highlights', -100, 100, 1],
+  ['shadows', 'Shadows', -100, 100, 1], ['temp', 'Temp', -100, 100, 1], ['tint', 'Tint', -100, 100, 1], ['clarity', 'Clarity', -100, 100, 1], ['saturation', 'Saturation', -100, 100, 1]];
+const maskJobs = [];
+let masksBodyEl = null, maskStatusEl = null, maskSliderRange = null;
+
+function maskName(kind, label) {
+  if (kind === 'subject') return 'Subject';
+  if (kind === 'people') return 'People';
+  if (kind === 'sky') return 'Sky';
+  if (kind === 'landscape') return LANDSCAPE[label] || label;
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+async function createMask(kind, label = '') {
+  const d = S.dev; if (!d || !pipeline.src.preview) return;
+  const job = { kind, label: maskName(kind, label), file: d.file };
+  maskJobs.push(job); renderMaskStatus();
+  try {
+    // A copy of the whole photo as it looks now (taken immediately; you can keep editing).
+    const field = await findMaskField(kind, label, analysisImage(d, d.settings));
+    await addMaskToPhoto(job.file, kind, job.label, field);
+  } catch (e) {
+    toast(cleanErr(e), 5000);
+  } finally {
+    maskJobs.splice(maskJobs.indexOf(job), 1); renderMaskStatus();
+  }
+}
+
+// Whole photo (no crop) at the analysis size, rendered with the given settings.
+function analysisImage(d, settings) {
+  const { W, H } = analysisSize(d.previewSize.w, d.previewSize.h);
+  const px = pipeline.renderOffscreen({ kind: 'preview', settings, info: d.info, cropOverride: { x: 0, y: 0, w: 1, h: 1, angle: 0 } }, W, H, 8);
+  return { px, W, H, img: canvasFromPixels(px, W, H) };
+}
+
+// Find one area of the photo; resolves with a grey canvas (white = selected) at W×H.
+async function findMaskField(kind, label, { px, W, H, img }) {
+  {
+    const vision = async (k) => {
+      const list = await sl.visionMasks(pngBase64(img), k);
+      return Promise.all(list.map(async (b64) => fieldFrom(await createImageBitmap(b64ToBlob(b64, 'image/png')), W, H)));
+    };
+    const claude = async (k, lab) => {
+      const jk = 1024 / Math.max(W, H), jc = document.createElement('canvas');
+      jc.width = Math.round(W * jk); jc.height = Math.round(H * jk);
+      const jx = jc.getContext('2d'); jx.imageSmoothingQuality = 'high'; jx.drawImage(img, 0, 0, jc.width, jc.height);
+      const r = await sl.claudeLocate({ jpegB64: jc.toDataURL('image/jpeg', 0.88).split(',')[1], kind: k, label: lab });
+      return r && r.found && Array.isArray(r.polygons) && r.polygons.length ? rasterPolys(r.polygons, W, H) : null;
+    };
+    const union = (fs) => { if (!fs.length) return null; const o = new Float32Array(fs[0].length); for (const f of fs) for (let i = 0; i < f.length; i++) o[i] = Math.max(o[i], f[i]); return o; };
+    let field = null;
+    if (kind === 'subject' || kind === 'people') {
+      field = union(await vision(kind));
+      if (!field || coverage(field) < 0.0005) { // Vision found nothing: ask Claude instead
+        const rough = await claude('object', kind === 'people' ? 'every person' : 'the main subject of the photo');
+        field = rough && refine(rough, px, W, H);
+      }
+    } else if (kind === 'object') {
+      const [rough, inst] = await Promise.all([claude('object', label), vision('subject').catch(() => [])]);
+      field = rough && (pickInstances(inst, rough) || refine(rough, px, W, H));
+    } else {
+      const rough = await claude(kind, label);
+      field = rough && refine(rough, px, W, H);
+    }
+    if (!field || coverage(field) < 0.0002) throw new Error(`Couldn't find ${maskName(kind, label).toLowerCase()} in this photo.`);
+    return fieldToCanvas(field, W, H);
+  }
+}
+
+// Save a mask image for a photo and describe it (not yet added to any settings).
+async function saveMaskFor(file, kind, label, canvas, extra = {}) {
+  const id = 'mask-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  const p = await sl.saveMask(file, id, pngBase64(canvas));
+  return { id, kind, label, file: p, invert: false, enabled: true, adj: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temp: 0, tint: 0, clarity: 0, saturation: 0 }, ...extra };
+}
+
+async function addMaskToPhoto(file, kind, label, canvas) {
+  const m = await saveMaskFor(file, kind, label, canvas), id = m.id;
+  if (S.dev && S.dev.file === file) {
+    pipeline.setLocalMask(id, canvas);
+    S.dev.settings.masks.push(m); S.selMask = id; S.maskShow = true;
+    commit('Mask: ' + label); renderMasksPanel(); requestRender();
+    toast(`${label} mask ready. Red shows what it covers (O hides it).`, 3500);
+  } else {
+    await appendToSidecar(file, 'masks', m, 'Mask: ' + label);
+    toast(`${label} mask added to ${file.split('/').pop()}`, 4000);
+  }
+}
+
+function renderMaskStatus() {
+  if (maskStatusEl) maskStatusEl.textContent = maskJobs.length ? maskJobs.map((j) => `Finding ${j.label.toLowerCase()}…`).join('  ') + ' You can keep editing.' : '';
+  renderJobsPill();
+}
+
+function renderMasksPanel() {
+  const b = masksBodyEl; if (!b || !b.isConnected) return;
+  b.innerHTML = '';
+  if (maskSliderRange) { sliders.splice(maskSliderRange[0], maskSliderRange[1]); maskSliderRange = null; }
+  if (!S.dev) return;
+  const masks = S.dev.settings.masks || [];
+  const obj = el('input', { type: 'text', placeholder: 'Object, e.g. the statue', style: 'flex:1; min-width:0' });
+  const pickObj = () => (obj.value.trim() ? createMask('object', obj.value.trim()) : toast('Type what to select'));
+  obj.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pickObj(); } });
+  const land = el('select', { style: 'flex:1' });
+  for (const [v, t] of Object.entries(LANDSCAPE)) land.append(el('option', { value: v }, t));
+  b.append(
+    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky')),
+    el('div', { class: 'row' }, obj, el('button', { onclick: pickObj }, 'Select')),
+    el('div', { class: 'row' }, el('label', {}, 'Landscape'), land, el('button', { onclick: () => createMask('landscape', land.value) }, 'Select')));
+  maskStatusEl = el('div', { class: 'ai-status' }); b.append(maskStatusEl); renderMaskStatus();
+  const list = el('div', { class: 'list' });
+  if (!masks.length) list.append(el('div', { class: 'hint' }, 'No masks yet.'));
+  masks.forEach((m, i) => {
+    const on = el('input', { type: 'checkbox', title: 'Mask on / off' }); on.checked = m.enabled !== false;
+    on.addEventListener('change', () => { m.enabled = on.checked; requestRender(); commit(`Mask ${m.label} ${on.checked ? 'on' : 'off'}`); });
+    list.append(el('div', { class: 'item' + (S.selMask === m.id ? ' on' : ''), title: 'Click to edit this mask',
+      onclick: (e) => { if (e.target.closest('input, .x')) return; S.selMask = S.selMask === m.id ? null : m.id; renderMasksPanel(); requestRender(); } },
+      on, el('span', { class: 'grow' }, m.label + (m.invert ? ' (inverted)' : '')),
+      el('span', { class: 'x', title: 'Delete mask', onclick: () => { masks.splice(i, 1); if (S.selMask === m.id) S.selMask = null; renderMasksPanel(); requestRender(); commit('Delete mask'); } }, '✕')));
+  });
+  b.append(list);
+  const idx = masks.findIndex((m) => m.id === S.selMask);
+  if (idx < 0) { if (masks.length) b.append(el('div', { class: 'hint' }, 'Click a mask to adjust it.')); return; }
+  const m = masks[idx];
+  const show = el('input', { type: 'checkbox' }); show.checked = S.maskShow;
+  show.addEventListener('change', () => { S.maskShow = show.checked; requestRender(); });
+  b.append(el('div', { class: 'sub' }, m.label),
+    el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, show, 'Overlay (O)'),
+      el('button', { onclick: () => { m.invert = !m.invert; renderMasksPanel(); requestRender(); commit('Invert mask'); } }, 'Invert'),
+      el('button', { title: 'Copy this mask to the AI brush', onclick: () => maskToBrush(m) }, '→ AI brush')));
+  const from = sliders.length;
+  for (const [k, label, min, max, step, fmt] of MASK_ADJ) slider(b, { k: `masks.${idx}.adj.${k}`, label, min, max, step, fmt: fmt || fmtSigned });
+  maskSliderRange = [from, sliders.length - from];
+}
+
+// ---------------- auto edit (Claude picks the sliders) ----------------
+let autoStatusEl = null, autoBtn = null;
+function buildAutoPanel(b) {
+  const style = el('input', { type: 'text', placeholder: 'Style (optional), e.g. moody, bright and airy', style: 'flex:1; min-width:0' });
+  style.value = S.autoStyle || '';
+  style.addEventListener('input', () => { S.autoStyle = style.value; });
+  const review = el('input', { type: 'checkbox' }); review.checked = S.autoReview !== false;
+  review.addEventListener('change', () => { S.autoReview = review.checked; });
+  autoBtn = el('button', { class: 'primary', onclick: () => autoEditNow(style.value) }, S.autoJob ? 'Working…' : 'Auto Edit with Claude');
+  autoBtn.disabled = !!S.autoJob;
+  autoStatusEl = el('div', { class: 'ai-status' }, S.autoJob ? S.autoJob.msg || '' : '');
+  const look = S.dev?.settings.autoLook;
+  b.append(
+    el('div', { class: 'hint' }, 'Claude looks at the whole photo and sets the sliders, curve, colours and masks for it. Everything stays editable, and ⌘Z undoes it.'),
+    el('div', { class: 'row' }, style),
+    el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, review, 'Let Claude check its result (slower, better)')),
+    el('div', { class: 'row' }, autoBtn),
+    autoStatusEl,
+    look ? el('div', { class: 'ai-note' }, 'Last auto edit: ' + look) : null);
+}
+
+async function autoEditNow(style = '') {
+  const d = S.dev; if (!d || !pipeline.src.preview) return;
+  if (S.autoJob) return toast('Auto edit is already running.');
+  S.autoJob = { name: d.photo.name, msg: 'Starting…' };
+  const say = (m) => { if (S.autoJob) S.autoJob.msg = m; if (autoStatusEl) autoStatusEl.textContent = m + ' You can keep working.'; };
+  if (autoBtn) { autoBtn.disabled = true; autoBtn.textContent = 'Working…'; }
+  renderJobsPill();
+  const t0 = performance.now();
+  try {
+    const r = await runAutoEdit({ S, pipeline, sl, defaults, analysisImage, findMaskField, saveMaskFor },
+      { style, review: S.autoReview !== false, onStatus: say });
+    const secs = Math.round((performance.now() - t0) / 1000);
+    const extra = r.notes.length ? ` (${r.notes.join('; ')})` : '';
+    if (S.dev && S.dev.file === r.file) {
+      S.dev.settings = r.settings;
+      S.selMask = null;
+      await afterSettingsReplaced();
+      commit('Auto edit (Claude)');
+      renderRight();
+      toast(`Auto edit done in ${secs} s: ${r.look}${extra}`, 6000);
+    } else {
+      const [side, info] = await Promise.all([sl.readSidecar(r.file), sl.info(r.file)]);
+      const hist = Array.isArray(side.history) && side.history.length ? side.history : [{ label: 'Import', settings: mergeSettings(defaults(info), {}) }];
+      hist.push({ label: 'Auto edit (Claude)', settings: clone(r.settings) });
+      await sl.writeSidecar(r.file, { settings: r.settings, history: hist, hIndex: hist.length - 1 });
+      toast(`Auto edit on ${r.file.split('/').pop()} done in ${secs} s. Open it to see.`, 5000);
+    }
+    say(`Done in ${secs} s.${extra}`);
+  } catch (e) {
+    say('Auto edit stopped: ' + cleanErr(e));
+    toast('Auto edit stopped: ' + cleanErr(e), 5000);
+  } finally {
+    S.autoJob = null; renderJobsPill();
+    if (autoBtn) { autoBtn.disabled = false; autoBtn.textContent = 'Auto Edit with Claude'; }
+  }
+}
+
+async function maskToBrush(m) {
+  const img = await loadImageBitmap(m.file);
+  resetMask();
+  const W = maskCanvas.width, H = maskCanvas.height;
+  const t = document.createElement('canvas'); t.width = W; t.height = H;
+  const tx = t.getContext('2d', { willReadFrequently: true }); tx.drawImage(img, 0, 0, W, H);
+  const d = tx.getImageData(0, 0, W, H);
+  for (let i = 0; i < d.data.length; i += 4) { let v = d.data[i]; if (m.invert) v = 255 - v; d.data[i] = d.data[i + 1] = d.data[i + 2] = 255; d.data[i + 3] = v > 127 ? 255 : 0; }
+  mctx.putImageData(d, 0, 0); S.maskDirty = true; pipeline.setMask(maskCanvas);
+  if (S.tool !== 'brush') setTool('brush');
+  requestRender();
+  toast('Mask copied to the AI brush. Brush to add, ⌥ to erase, then say what to change.', 4000);
+}
+
 // ---------------- toolbar ----------------
+function action(symbol, title, onclick, label = '', cls = '') {
+  return el('button', { title, 'aria-label':title, onclick, class:cls }, icon(symbol), label || null);
+}
+function updateUndo() {
+  const d = S.dev;
+  if ($('#undo')) {
+    $('#undo').disabled = !d || d.hIndex <= 0;
+    $('#redo').disabled = !d || d.hIndex >= d.history.length - 1;
+  }
+}
 function renderToolbar() {
-  const t = $('#toolbar'); t.innerHTML = '';
-  if (S.module === 'library') {
-    t.append(el('button', { class: S.libView === 'grid' ? 'on' : '', title: 'Grid (G)', onclick: () => setLibView('grid') }, '▦ Grid'),
-      el('button', { class: S.libView === 'loupe' ? 'on' : '', title: 'Loupe (E)', onclick: () => setLibView('loupe') }, '▢ Loupe'));
-    const size = el('input', { type: 'range', min: 120, max: 360, value: parseInt(getComputedStyle($('#grid')).getPropertyValue('--cell')) || 190, style: 'width:120px' });
+  const t = $('#toolbar'), bar = $('#viewbar');
+  t.replaceChildren(); bar.replaceChildren();
+  const library = S.module === 'library', grid = library && S.libView === 'grid';
+  const ph = S.photos[S.cur], matches = visible();
+  $('#actions .primary').disabled = !ph;
+  $('#modules [data-mod=develop]').disabled = !ph;
+  for (const b of document.querySelectorAll('#modules button')) b.setAttribute('aria-pressed', b.classList.contains('on'));
+  $('#guidance').textContent = S.tool === 'crop' ? 'Drag to crop  ·  Return to finish' : S.tool === 'brush' ? 'Paint to select  ·  [ ] Resize  ·  ⌥ Erase' : S.tool === 'wb' ? 'Click a neutral gray area' : '';
+  if (library) {
+    const size = el('input', { type:'range', min:120, max:360, 'aria-label':'Thumbnail size', value:parseInt(getComputedStyle($('#grid')).getPropertyValue('--cell')) || 210 });
     size.addEventListener('input', () => $('#grid').style.setProperty('--cell', size.value + 'px'));
-    t.append(el('span', { class: 'spacer' }), el('label', { class: 'info' }, 'Thumbnails'), size,
-      el('button', { onclick: importFolder }, 'Import…'), el('button', { onclick: openExport }, 'Export…'), el('button', { onclick: showKeys, title: 'Shortcuts (?)' }, '?'));
+    bar.append(el('strong',{}, grid ? S.folder?.split('/').pop() || 'Library' : ph?.name || ''),
+      el('span',{class:'count'}, S.selected.size > 1 ? S.selected.size+' selected' : matches.length+' photo'+(matches.length===1?'':'s')),
+      el('div',{class:'spacer'}));
+    if (grid) bar.append(size);
+    const loupe = action('loupe','Loupe (E)',()=>setLibView('loupe'),'',grid?'':'on');
+    loupe.disabled = !ph;
+    bar.append(el('div',{class:'tabs'},action('library','Grid (G)',()=>setLibView('grid'),'',grid?'on':''),loupe));
+    if (grid) return;
+  } else {
+    const back = action('undo','Undo (⌘Z)',undo), forward = action('redo','Redo (⇧⌘Z)',redo);
+    back.id='undo'; forward.id='redo';
+    bar.append(el('div',{class:'group'},back,forward), el('strong',{},ph?.name || ''),
+      el('div',{class:'group'},action('film','Toggle filmstrip',()=>app.classList.toggle('hide-film')),
+        action('loupe','Toggle 100% zoom (Z)',()=>{
+          if (!S.dev?.previewSize) return;
+          const r=imgRect(); zoomTo(r.x+r.w/2,r.y+r.h/2);
+        }, S.zoom==='1:1'?'100%':'Fit', S.zoom==='1:1'?'on':'')));
+    updateUndo();
+  }
+  const idx = matches.findIndex(x=>x.i===S.cur);
+  const prev = action('prev','Previous photo (←)',()=>step(-1)), next = action('next','Next photo (→)',()=>step(1));
+  prev.disabled = idx<=0; next.disabled = idx>=matches.length-1;
+  const nav = el('div',{class:'group nav'},prev,el('span',{},(idx+1)+' / '+matches.length),next);
+  if (library) {
+    t.append(nav, el('span',{class:'info'},S.dev?describe(S.dev.info):''), action('develop','Develop (D)',()=>setModule('develop'),'Develop'));
     return;
   }
-  const d = S.dev;
-  t.append(
-    el('button', { class: S.before && !S.split ? 'on' : '', title: 'Before / after (\\)', onclick: () => { S.before = !S.before; S.split = false; viewer.classList.remove('split'); renderToolbar(); requestRender(); } }, 'Before'),
-    el('button', { class: S.split ? 'on' : '', title: 'Side by side (Y)', onclick: toggleSplit }, '◧ Split'),
-    el('button', { class: S.zoom === '1:1' ? 'on' : '', title: 'Zoom 100% (Z)', onclick: () => { const r = imgRect(); zoomTo(r.x + r.w / 2, r.y + r.h / 2); } }, '1:1'),
-    el('button', { 'data-tool': 'crop', class: S.tool === 'crop' ? 'on' : '', title: 'Crop (R)', onclick: () => setTool('crop') }, '⛶'),
-    el('button', { 'data-tool': 'wb', class: S.tool === 'wb' ? 'on' : '', title: 'White balance picker (W)', onclick: () => setTool('wb') }, '◎'),
-    el('button', { 'data-tool': 'brush', class: S.tool === 'brush' ? 'on' : '', title: 'AI object brush (B)', onclick: () => setTool('brush') }, '✎ AI'),
-    el('span', { class: 'info' }, S.tool === 'crop' ? 'Drag the frame edges or move it. Enter or R when done.' : S.tool === 'brush' ? 'Paint the object. [ ] brush size, ⌥ erases.' : S.tool === 'wb' ? 'Click something that should be neutral grey.' : (d ? `${d.photo.name}  ·  ${describe(d.info)}` : '')),
-    el('span', { class: 'spacer' }),
-    el('button', { onclick: undo, title: 'Undo (⌘Z)' }, '↶'), el('button', { onclick: redo, title: 'Redo (⇧⌘Z)' }, '↷'),
-    el('button', { onclick: openExport, title: 'Export (⇧⌘E)' }, 'Export…'), el('button', { onclick: showKeys, title: 'Shortcuts (?)' }, '?'));
+  const tools = el('div',{class:'tools'});
+  for (const [tool,symbol,label,title] of [['crop','crop','Crop','Crop (R)'], ['wb','wb','Picker','White balance (W)'], ['brush','sparkle','AI Edit','AI object brush (B)']]) {
+    const b = action(symbol,title,()=>setTool(tool),label,S.tool===tool?'on':'');
+    b.dataset.tool=tool; tools.append(b);
+    if (tool === 'wb') tools.append(action('effects','Show masks',()=>{
+      app.classList.remove('hide-sides');
+      const section = $('#right [data-panel=masks]');
+      if (section.classList.contains('closed')) section.querySelector('h3').click();
+      section.scrollIntoView({block:'nearest'});
+    }, 'Masks'));
+  }
+  t.append(nav, tools, el('div',{class:'group compare'},
+    action('before','Before / after (\\)',()=>{S.before=!S.before; S.split=false; viewer.classList.remove('split'); renderToolbar(); requestRender();},'',S.before?'on':''),
+    action('split','Split comparison (Y)',toggleSplit,'',S.split?'on':'')));
 }
 function toggleSplit() { S.split = !S.split; S.before = false; viewer.classList.toggle('split', S.split); renderToolbar(); requestRender(); }
 
@@ -937,7 +1369,14 @@ async function openExport() {
   const dir = el('span', { class: 'info', style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, ex.dir);
   const bar = el('div'); const msg = el('div', { class: 'hint' });
   fmt.value = ex.format; bits.value = ex.bits; sizeSel.value = ex.sizeMode;
-  const upd = () => { q.parentElement.style.display = fmt.value === 'jpeg' ? '' : 'none'; bits.parentElement.style.display = fmt.value === 'jpeg' ? 'none' : ''; long.style.display = sizeSel.value === 'long' ? '' : 'none'; qv.textContent = q.value; };
+  const upd = () => {
+    for (const field of [q, bits]) {
+      const row = field.parentElement;
+      row.hidden = row.previousElementSibling.hidden = (field === q) !== (fmt.value === 'jpeg');
+    }
+    long.hidden = long.nextElementSibling.hidden = sizeSel.value !== 'long';
+    qv.textContent = q.value + '%';
+  };
   fmt.onchange = upd; q.oninput = upd; sizeSel.onchange = upd;
   const go = el('button', { class: 'primary' }, ids.length > 1 ? `Export ${ids.length} photos` : 'Export');
   const cancel = el('button', { onclick: () => { $('#modal-wrap').hidden = true; } }, 'Cancel');
@@ -979,6 +1418,7 @@ async function exportPhoto(ph, ex, onProgress) {
   const p = await sl.decode(ph.file, 0, settings.lumaNR / 100, settings.colorNR / 100);
   const src = pipeline.loadSource('export', await fetchBuffer(p));
   await ensureLayers(settings.layers);
+  await ensureLocalMasks(settings.masks);
   onProgress(0.3);
   try {
     const cr = settings.crop;
@@ -996,7 +1436,7 @@ async function exportPhoto(ph, ex, onProgress) {
 
 // ---------------- shortcuts ----------------
 const KEYS = [['G', 'Library grid'], ['E', 'Library loupe'], ['D', 'Develop'], ['← →', 'Previous / next photo'], ['0 – 5', 'Star rating'], ['P / X / U', 'Pick / reject / unflag'],
-  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or click', 'Zoom 100% / fit'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'],
+  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or click', 'Zoom 100% / fit'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
   ['[ ]', 'Brush size'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['⇧⌘C / ⇧⌘V', 'Copy / paste settings'], ['⇧⌘R', 'Reset all settings'], ['⇧⌘E', 'Export'], ['⇧⌘I', 'Import folder'],
   ['Tab', 'Hide side panels'], ['⇧Tab', 'Hide all panels'], ['Esc', 'Leave tool'], ['?', 'This list']];
 function showKeys() {
@@ -1036,10 +1476,11 @@ window.addEventListener('keydown', (e) => {
   else if ((k === 'r' || k === 'R') && S.dev) { if (S.module !== 'develop') setModule('develop'); setTool('crop'); }
   else if ((k === 'w' || k === 'W') && S.dev) { if (S.module !== 'develop') setModule('develop'); setTool('wb'); }
   else if ((k === 'b' || k === 'B') && S.dev) setTool('brush');
+  else if (k === 'o' && S.dev) { S.maskShow = !S.maskShow; renderMasksPanel(); requestRender(); }
   else if (k === '[') { S.brush.size = Math.max(5, S.brush.size * 0.85); requestRender(); }
   else if (k === ']') { S.brush.size = Math.min(400, S.brush.size * 1.18); requestRender(); }
   else if (k === 'Enter' && S.tool === 'crop') setTool(null);
-  else if (k === 'Escape') { if (S.tool) setTool(null); else if (S.zoom === '1:1') { S.zoom = 'fit'; viewer.classList.remove('zoomed'); requestRender(); } }
+  else if (k === 'Escape') { if (S.tool) setTool(null); else if (S.zoom === '1:1') { S.zoom = 'fit'; viewer.classList.remove('zoomed'); requestRender(); renderToolbar(); } }
   else if (k === '?') showKeys();
 });
 
@@ -1065,6 +1506,13 @@ function pasteSettings() {
 
 // ---------------- start ----------------
 document.querySelectorAll('#modules button').forEach((b) => b.addEventListener('click', () => setModule(b.dataset.mod)));
+for (const b of document.querySelectorAll('#modules button')) b.prepend(icon(b.dataset.mod, 16));
+$('#actions').append(
+  action('help','Keyboard shortcuts (?)',showKeys),
+  action('panels','Toggle sidebars (Tab)',()=>app.classList.toggle('hide-sides')),
+  el('i',{class:'divider'}),
+  action('import','Import photos or a folder (⇧⌘I)',importFolder,'Import'),
+  action('export','Export (⇧⌘E)',openExport,'Export','primary'));
 $('#empty-import').addEventListener('click', importFolder);
 $('#modal-wrap').addEventListener('mousedown', (e) => { if (e.target.id === 'modal-wrap' && !e.target.querySelector('button.primary:disabled')) $('#modal-wrap').hidden = true; });
 

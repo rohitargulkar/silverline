@@ -134,8 +134,87 @@ function findCodex() {
   return candidates.find((c) => fs.existsSync(c)) || null;
 }
 
+
+// ---------- masks ----------
+// Apple Vision on this Mac: people / main subject. Returns one grey PNG (base64) per instance.
+async function visionMasks(pngB64, kind) {
+  const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-mask-'));
+  try {
+    const inp = path.join(work, 'in.png');
+    await fsp.writeFile(inp, Buffer.from(pngB64, 'base64'));
+    const r = JSON.parse(await run(RAWTOOL, ['segment', inp, path.join(work, 'm'), kind === 'people' ? 'people' : 'subject']));
+    const out = [];
+    for (let i = 0; i < r.count; i++) out.push((await fsp.readFile(path.join(work, `m-${i}.png`))).toString('base64'));
+    return out;
+  } finally { fsp.rm(work, { recursive: true, force: true }).catch(() => {}); }
+}
+
+function findClaude() {
+  const c = [path.join(os.homedir(), '.local/bin/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude', path.join(os.homedir(), '.claude/local/claude')];
+  return c.find((p) => fs.existsSync(p)) || null;
+}
+
+const { autoEditContent } = require('./autoedit-prompt');
+const LANDSCAPE = {
+  mountains: 'mountains and hills', water: 'water (sea, lake, river, pool)', vegetation: 'vegetation (trees, bushes, grass, plants)',
+  ground: 'the ground (floor, road, sand, dirt, deck)', architecture: 'buildings and built structures', 'natural-ground': 'natural ground (rock, soil, snow)',
+};
+// Claude (your Claude subscription, no API key, no tools) looks at a small copy of the photo
+// and says where the thing is: a box and outline polygons, in 0–1000 coordinates.
+async function claudeLocate({ jpegB64, kind, label }) {
+  const what = kind === 'sky' ? 'the SKY (all visible sky, including sky seen through gaps)'
+    : kind === 'landscape' ? (LANDSCAPE[label] || String(label))
+    : `the object described as "${String(label).replace(/"/g, "'").slice(0, 200)}" (if there are several, include all of them)`;
+  const text = [
+    `You are the selection step inside a photo editor. Find ${what} in this photo.`,
+    'Reply with ONLY one JSON object, no other text:',
+    '{"found": true|false, "box": [x0, y0, x1, y1], "polygons": [[[x, y], ...], ...]}',
+    'Coordinates are integers 0-1000: x as a fraction of the image width, y of the height, origin top-left.',
+    'Each polygon traces the outline closely (20-80 points); use several polygons for separate parts. Leave out anything in front of it.',
+  ].join('\n');
+  const r = await runClaude([{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: jpegB64 } }, { type: 'text', text }], 'sonnet', 3);
+  return parseJSONReply(r, 'Claude did not return a selection.');
+}
+
+function parseJSONReply(text, why) {
+  const m = String(text).match(/\{[\s\S]*\}/);
+  if (!m) throw new Error(why);
+  try { return JSON.parse(m[0]); } catch { throw new Error(why); }
+}
+
+// One Claude Code call on your Claude subscription: no API key, no tools, no files, nothing saved.
+// content: Anthropic message content blocks (images + text). Resolves with Claude's reply text.
+const claudeProcs = new Set();
+async function runClaude(content, model = 'sonnet', minutes = 3) {
+  const claude = findClaude();
+  if (!claude) throw new Error('Claude Code was not found. Install it and sign in with your Claude account.');
+  const msg = { type: 'user', message: { role: 'user', content } };
+  const env = { ...process.env }; delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; delete env.ANTHROPIC_BASE_URL;
+  const args = ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--tools', '', '--strict-mcp-config', '--setting-sources', 'project', '--no-session-persistence'];
+  const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-claude-'));
+  return new Promise((resolve, reject) => {
+    const proc = spawn(claude, args, { cwd: work, env }); claudeProcs.add(proc);
+    let out = '', err = '';
+    const timer = setTimeout(() => proc.kill('SIGTERM'), minutes * 60 * 1000);
+    proc.stdout.on('data', (d) => (out += d)); proc.stderr.on('data', (d) => (err += d));
+    proc.on('error', reject);
+    proc.on('close', () => {
+      clearTimeout(timer); claudeProcs.delete(proc); fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+      const line = out.split('\n').reverse().find((l) => l.includes('"type":"result"'));
+      if (!line) return reject(new Error('Claude gave no answer. ' + (err.trim().split('\n').pop() || 'Is Claude Code signed in? Run: claude')));
+      const r = JSON.parse(line);
+      if (r.is_error) return reject(new Error('Claude: ' + String(r.result || r.subtype).slice(0, 200)));
+      resolve(String(r.result));
+    });
+    proc.stdin.end(JSON.stringify(msg) + '\n');
+  });
+}
+
 let aiProc = null;
 async function aiEdit(win, { contextPng, cropPng, maskPng, prompt }) {
+  // Tests only: SILVERLINE_FAKE_AI returns the crop unchanged after a short wait (no ChatGPT call).
+  if (process.env.SILVERLINE_FAKE_AI) { await new Promise((r) => setTimeout(r, +process.env.SILVERLINE_FAKE_AI || 4000)); return { png: cropPng, seconds: 0 }; }
   const codex = findCodex();
   if (!codex) throw new Error('Codex was not found. Install the ChatGPT app and sign in to Codex.');
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-ai-'));
@@ -215,8 +294,8 @@ async function aiEdit(win, { contextPng, cropPng, maskPng, prompt }) {
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500, height: 940, minWidth: 1100, minHeight: 700,
-    backgroundColor: '#1a1a1b', title: 'Silverline',
-    titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 14 },
+    backgroundColor: '#19191b', title: 'Silverline',
+    titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 21 },
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   win.loadURL('sl://app/index.html');
@@ -292,6 +371,26 @@ app.whenReady().then(async () => {
     });
     sideQueue.set(file, job);
     return job;
+  });
+  h('mask:vision', (w, pngB64, kind) => visionMasks(pngB64, kind));
+  h('mask:claude', (w, req) => claudeLocate(req));
+  // Auto edit: Claude looks at the whole photo and returns slider settings + masks (JSON).
+  h('auto:edit', async (w, req) => parseJSONReply(await runClaude(autoEditContent(req), 'opus', 5), 'Claude did not return settings.'));
+  h('auto:cancel', () => { for (const p of claudeProcs) p.kill('SIGTERM'); return true; });
+  h('mask:claudeAvailable', async () => {
+    const c = findClaude(); if (!c) return { ok: false, why: 'Claude Code is not installed.' };
+    try {
+      const env = { ...process.env }; delete env.ANTHROPIC_API_KEY;
+      const st = JSON.parse(await run(c, ['auth', 'status'], { env }));
+      if (!st.loggedIn) return { ok: false, why: 'Claude Code is not signed in. Run: claude, then /login' };
+      if (st.authMethod !== 'claude.ai') return { ok: false, why: 'Claude Code is signed in with an API key, not your Claude subscription. Run: claude, then /login' };
+      return { ok: true, why: 'Signed in with your Claude account' };
+    } catch { return { ok: true, why: '' }; }
+  });
+  h('mask:save', async (w, file, id, pngB64) => {
+    if (!isAllowed(file)) throw new Error('not allowed');
+    const dir = layerDir(file); await fsp.mkdir(dir, { recursive: true });
+    const p = path.join(dir, id + '.png'); await fsp.writeFile(p, Buffer.from(pngB64, 'base64')); return p;
   });
   h('layer:save', async (w, file, id, imagePngB64, maskPngB64) => {
     if (!isAllowed(file)) throw new Error('not allowed');

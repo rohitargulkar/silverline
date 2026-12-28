@@ -36,9 +36,13 @@ const DEVELOP = COMMON + `
 uniform sampler2D uSrc, uCurve, uMask;
 uniform vec2 uTexel; uniform float uTargetH; uniform vec2 uImgOrigin, uImgSize;
 uniform vec2 uCropXY, uCropWH; uniform float uAngle, uAspect;
-uniform vec3 uWB; uniform float uExpo, uHi, uSh, uWh, uBl, uCon, uVib, uSat, uSharp, uVig;
+uniform vec3 uWB; uniform float uExpo, uHi, uSh, uWh, uBl, uCon, uVib, uSat, uSharp, uVig, uClar, uClarLod;
 uniform vec3 uHsl[8];
 uniform int uMaskOn, uNeutral; uniform vec3 uBg;
+// Local masks (Masks panel): up to 8. uLA = exposure, highlights, shadows, contrast; uLB = temp, tint, saturation, invert.
+uniform sampler2D uLM0, uLM1, uLM2, uLM3, uLM4, uLM5, uLM6, uLM7;
+uniform vec4 uLA[8], uLB[8], uLC[8]; uniform int uLN, uLShow;
+
 out vec4 o;
 
 vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
@@ -79,16 +83,39 @@ void main(){
               texture(uSrc, s + vec2(0.0, uTexel.y)).rgb + texture(uSrc, s - vec2(0.0, uTexel.y)).rgb) * 0.25;
     c = max(c + uSharp * (c - n), 0.0);
   }
-  // white balance + exposure (linear light)
-  c *= uWB * exp2(uExpo + 0.25);
+
+  // local masks: how much each mask covers this pixel, and the summed local adjustments
+  float m0 = uLN > 0 ? abs(uLB[0].w - texture(uLM0, s).r) : 0.0;
+  float m1 = uLN > 1 ? abs(uLB[1].w - texture(uLM1, s).r) : 0.0;
+  float m2 = uLN > 2 ? abs(uLB[2].w - texture(uLM2, s).r) : 0.0;
+  float m3 = uLN > 3 ? abs(uLB[3].w - texture(uLM3, s).r) : 0.0;
+  float m4 = uLN > 4 ? abs(uLB[4].w - texture(uLM4, s).r) : 0.0;
+  float m5 = uLN > 5 ? abs(uLB[5].w - texture(uLM5, s).r) : 0.0;
+  float m6 = uLN > 6 ? abs(uLB[6].w - texture(uLM6, s).r) : 0.0;
+  float m7 = uLN > 7 ? abs(uLB[7].w - texture(uLM7, s).r) : 0.0;
+  vec4 LA = m0 * uLA[0] + m1 * uLA[1] + m2 * uLA[2] + m3 * uLA[3] + m4 * uLA[4] + m5 * uLA[5] + m6 * uLA[6] + m7 * uLA[7];
+  vec3 LB = m0 * uLB[0].xyz + m1 * uLB[1].xyz + m2 * uLB[2].xyz + m3 * uLB[3].xyz + m4 * uLB[4].xyz + m5 * uLB[5].xyz + m6 * uLB[6].xyz + m7 * uLB[7].xyz;
+  float LCl = m0 * uLC[0].x + m1 * uLC[1].x + m2 * uLC[2].x + m3 * uLC[3].x + m4 * uLC[4].x + m5 * uLC[5].x + m6 * uLC[6].x + m7 * uLC[7].x;
+  float mShow = 0.0; if (uLShow == 0) mShow = m0; if (uLShow == 1) mShow = m1; if (uLShow == 2) mShow = m2; if (uLShow == 3) mShow = m3; if (uLShow == 4) mShow = m4; if (uLShow == 5) mShow = m5; if (uLShow == 6) mShow = m6; if (uLShow == 7) mShow = m7;
+  // white balance + exposure (linear light), plus local temp/tint/exposure
+  c *= uWB * exp2(uExpo + LA.x + 0.25) * exp2(vec3(LB.x * 0.5, -LB.y * 0.35, -LB.x * 0.5));
   // highlights / shadows: gain by how far a pixel is from middle grey, in stops
   float ev = log2(max(lum(c), 1e-5) / 0.18);
   float hw = smoothstep(-0.5, 2.5, ev), sw = 1.0 - smoothstep(-5.0, 0.0, ev);
-  c *= exp2(uHi * 1.6 * hw + uSh * 1.6 * sw);
+  c *= exp2((uHi + LA.y) * 1.6 * hw + (uSh + LA.z) * 1.6 * sw);
+  // clarity: midtone local contrast against a blurred copy (from the mipmaps, so the same
+  // relative radius at preview and full size)
+  float clar = uClar + LCl;
+  if (clar != 0.0) {
+    vec3 bl = textureLod(uSrc, s, uClarLod).rgb * uWB * exp2(uExpo + LA.x + 0.25);
+    float d = clamp(log2(max(lum(c), 1e-5)) - log2(max(lum(bl), 1e-5)), -2.0, 2.0);
+    float evc = log2(max(lum(c), 1e-5) / 0.18);
+    c *= exp2(clar * 0.7 * d * exp(-evc * evc / 10.0));
+  }
   // base tone curve to display
   vec3 y = oetf(aces(c));
   // contrast (S-curve around mid), whites, blacks
-  float k = uCon * 0.9;
+  float k = clamp(uCon + LA.w, -1.0, 1.5) * 0.9;
   y = y + k * (y - 0.5) * y * (1.0 - y) * 2.0;
   y *= 1.0 + uWh * 0.4 * smoothstep(0.25, 1.0, y);
   vec3 bw = 1.0 - smoothstep(0.0, 0.4, y);
@@ -118,7 +145,7 @@ void main(){
   // vibrance (protects already-saturated colours) and saturation
   float l = lum(y), sat = max(y.r, max(y.g, y.b)) - min(y.r, min(y.g, y.b));
   y = mix(vec3(l), y, 1.0 + uVib * (1.0 - sat) * 0.9);
-  y = mix(vec3(l), y, 1.0 + uSat);
+  y = mix(vec3(l), y, max(0.0, 1.0 + uSat + LB.z));
   // post-crop vignette
   if (uVig != 0.0) {
     float ar = (uCropWH.x * uAspect) / uCropWH.y;
@@ -127,6 +154,7 @@ void main(){
     y = uVig < 0.0 ? y * (1.0 + uVig * v * 0.85) : mix(y, vec3(1.0), uVig * v * 0.8);
   }
   if (uMaskOn == 1) { float m = texture(uMask, s).r; y = mix(y, vec3(1.0, 0.25, 0.3), m * 0.55); }
+  if (uLShow >= 0) y = mix(y, vec3(1.0, 0.25, 0.3), mShow * 0.5);
   o = vec4(clamp(y, 0.0, 1.0), 1.0);
 }`;
 
@@ -157,6 +185,7 @@ export class Pipeline {
     this.identityLUT = curveLUT([[0, 0], [1, 1]]);
     this.maskTex = null;
     this.layerTex = new Map(); // layer id -> {img, mask}
+    this.localTex = new Map(); // local mask id -> texture
     this.src = {}; // 'preview' | 'full' -> {tex, w, h, composed}
   }
 
@@ -226,6 +255,17 @@ export class Pipeline {
     this.invalidateComposite();
   }
   hasLayer(id) { return this.layerTex.has(id); }
+  // Local masks (grey image, white = selected), sampled in photo coordinates.
+  setLocalMask(id, src) {
+    const gl = this.gl, old = this.localTex.get(id);
+    if (old) gl.deleteTexture(old);
+    const t = this.tex(1, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    this.localTex.set(id, t);
+  }
+  hasLocalMask(id) { return this.localTex.has(id); }
+  clearLocalMasks() { for (const t of this.localTex.values()) this.gl.deleteTexture(t); this.localTex.clear(); }
   clearLayers() { for (const v of this.layerTex.values()) { this.gl.deleteTexture(v.img); this.gl.deleteTexture(v.mask); } this.layerTex.clear(); this.invalidateComposite(); }
   invalidateComposite() { for (const s of Object.values(this.src)) { if (s.composed) this.gl.deleteTexture(s.composed); s.composed = null; s.composedKey = null; } }
 
@@ -312,10 +352,27 @@ export class Pipeline {
     gl.uniform1f(u.uSat, z ? 0 : st.saturation / 100);
     gl.uniform1f(u.uSharp, z ? 0 : (st.sharpen / 100) * 0.9);
     gl.uniform1f(u.uVig, z ? 0 : st.vignette / 100);
+    gl.uniform1f(u.uClar, z ? 0 : (st.clarity || 0) / 100);
+    gl.uniform1f(u.uClarLod, Math.max(0, Math.log2(Math.max(s.w, s.h) / 96)));
     const hsl = new Float32Array(24);
     for (let i = 0; i < 8; i++) { hsl[i * 3] = z ? 0 : st.hsl.hue[i] / 100; hsl[i * 3 + 1] = z ? 0 : st.hsl.sat[i] / 100; hsl[i * 3 + 2] = z ? 0 : st.hsl.lum[i] / 100; }
     gl.uniform3fv(u.uHsl, hsl);
     gl.uniform3f(u.uBg, ...(o.bg || [0.102, 0.102, 0.106]));
+    // local masks
+    const masks = before ? [] : (st.masks || []).filter((m) => m.enabled !== false && this.localTex.has(m.id)).slice(0, 8);
+    const LA = new Float32Array(32), LB = new Float32Array(32), LC = new Float32Array(32);
+    let show = -1;
+    masks.forEach((m, i) => {
+      const a = m.adj || {};
+      LA.set([(a.exposure || 0), (a.highlights || 0) / 100, (a.shadows || 0) / 100, (a.contrast || 0) / 100], i * 4);
+      LB.set([(a.temp || 0) / 100, (a.tint || 0) / 100, (a.saturation || 0) / 100, m.invert ? 1 : 0], i * 4);
+      LC[i * 4] = (a.clarity || 0) / 100;
+      this.bindTex(3 + i, this.localTex.get(m.id), u['uLM' + i]);
+      if (o.showLocal && o.showLocal === m.id) show = i;
+    });
+    for (let i = masks.length; i < 8; i++) this.bindTex(3 + i, this.curveTex, u['uLM' + i]);
+    gl.uniform4fv(u.uLA, LA); gl.uniform4fv(u.uLB, LB); gl.uniform4fv(u.uLC, LC);
+    gl.uniform1i(u.uLN, masks.length); gl.uniform1i(u.uLShow, show);
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -370,7 +427,7 @@ export class Pipeline {
   // RGB histogram of the current look (small off-screen render).
   histogram(o) {
     const W = 256, H = 170;
-    const px = this.renderOffscreen({ ...o, before: false, showMask: false }, W, H, 8);
+    const px = this.renderOffscreen({ ...o, before: false, showMask: false, showLocal: null }, W, H, 8);
     const hr = new Uint32Array(64), hg = new Uint32Array(64), hb = new Uint32Array(64);
     for (let i = 0; i < px.length; i += 4) { hr[px[i] >> 2]++; hg[px[i + 1] >> 2]++; hb[px[i + 2] >> 2]++; }
     return { r: hr, g: hg, b: hb };

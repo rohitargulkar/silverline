@@ -42,6 +42,34 @@ Edits never touch the RAW file. They are saved in a hidden `.silverline` folder 
 
 Double-click a slider's name to reset it.
 
+## Masks (local adjustments)
+
+In Develop, the **Masks** panel selects part of the photo. You then change Exposure, Contrast, Highlights, Shadows, Temp, Tint and Saturation for that part only.
+
+| Button | Who finds it | Time |
+|---|---|---|
+| Subject, People | Apple Vision, on this Mac. If it finds nothing (for example small people at night), Claude is asked instead. | under 1 s |
+| Object ("the statue") | Claude outlines it. If Apple Vision found the same thing, its sharper edge is used. | about 5 s |
+| Sky, Landscape (mountains, water, vegetation, ground, buildings) | Claude outlines it, and Silverline snaps the outline to the real edges by comparing colours. | about 8 s |
+
+How Claude is used: a 1024 px copy of the photo goes to Claude Code, signed in with your Claude account. No API key is used, and Claude gets no tools or file access. It only replies with an outline. Masks are saved next to your photos in `.silverline/`. Invert flips a mask. **→ AI brush** copies a mask into the AI brush. **O** shows or hides the red overlay.
+
+All mask finding and AI edits run in the background. You can keep using the sliders or open another photo, and a finished result goes to the photo it was started on.
+
+## Auto Edit (Claude picks the sliders)
+
+In Develop, open **Auto Edit** and press **Auto Edit with Claude**. You can type a style first, such as "moody" or "bright and airy".
+
+1. Silverline renders the whole photo with default settings and sends a 1568 px copy to Claude, signed in with your Claude account. No API key is used and Claude has no tools.
+2. Claude replies only with numbers: white balance, exposure, contrast, highlights, shadows, whites, blacks, clarity, vibrance, saturation, a tone curve, HSL, sharpening, noise reduction, vignette, and up to 4 masks with their own values. For example: "subject +0.4 EV", "background −0.2 EV", or "sky cooler and less saturated".
+3. Silverline finds those mask areas the usual way (Apple Vision or Claude outlines).
+4. If "Let Claude check its result" is on, Claude sees the before and after and corrects its numbers.
+5. Everything lands as one history step, made of normal sliders and masks you can change. ⌘Z undoes it.
+
+**No new pixels are ever made.** Auto Edit only changes the brightness, colour and contrast of the pixels your camera captured, the same as moving the sliders yourself. Generating pixels happens only in the separate **AI Object Edit** brush, and only when you use it.
+
+It takes about 20–30 seconds and runs in the background. `node test/autoedit.js [some.dng]` tests it for real, using your Claude plan.
+
 ## AI object edit
 
 1. In Develop, press **B** and brush over the object. Include the space it should grow into. For "taller", paint above it too.
@@ -63,6 +91,9 @@ How it works:
 Brush the whole object if you can. If you brush only half a statue, the model may redraw the whole statue inside that half, and it won't line up at the brush edge.
 
 ## Tests
+
+`node test/masks.js [some.dng]` checks masks, brush feather and background AI edits. It uses Apple Vision and your Claude plan for real, and fakes the ChatGPT step.
+
 
 ```bash
 npm test

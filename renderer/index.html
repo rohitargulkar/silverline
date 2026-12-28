@@ -17,25 +17,30 @@
       </svg>
       <span>Silverline</span>
     </div>
-    <div id="status"></div>
-    <nav id="modules">
-      <button data-mod="library" class="on">Library</button>
-      <span class="sep">|</span>
-      <button data-mod="develop">Develop</button>
+    <nav id="modules" aria-label="Workspace">
+      <button data-mod="library" class="on" title="Library (G)">Library</button>
+      <button data-mod="develop" title="Develop (D)">Develop</button>
     </nav>
+    <div id="actions"></div>
   </header>
-
   <aside id="left" class="side"></aside>
-
   <main id="center">
+    <div id="viewbar"></div>
     <div id="grid" tabindex="-1"></div>
     <div id="viewer">
       <canvas id="gl"></canvas>
       <canvas id="overlay"></canvas>
       <div id="ba-labels"><span>Before</span><span>After</span></div>
-      <div id="empty-msg">Import a folder of RAW photos to begin<br><button id="empty-import">Import Folder…</button></div>
+      <div id="guidance"></div>
     </div>
     <div id="toolbar"></div>
+    <div id="empty-msg">
+      <div class="stack" aria-hidden="true"><i></i><i></i><i></i></div>
+      <h1>Bring in your photos</h1>
+      <p>Drop RAW photos or a folder here to start editing.</p>
+      <button id="empty-import" class="primary">Import Photos…</button>
+      <small>⌘ ⇧ I</small>
+    </div>
   </main>
 
   <aside id="right" class="side"></aside>
@@ -44,7 +49,8 @@
 </div>
 
 <div id="modal-wrap" hidden><div id="modal"></div></div>
-<div id="toast"></div>
+<div id="status" role="status"></div>
+<div id="toast" role="status"></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ export function defaults(info = {}) {
     temp: Math.round(info.asShotTemp || 5500),
     tint: Math.round(info.asShotTint || 0),
     exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
-    vibrance: 0, saturation: 0,
+    clarity: 0, vibrance: 0, saturation: 0,
     curve: [[0, 0], [1, 1]],
     hsl: { hue: Array(8).fill(0), sat: Array(8).fill(0), lum: Array(8).fill(0) },
     sharpen: 25, lumaNR: Math.round((info.lumaNR ?? 0) * 100), colorNR: Math.round((info.colorNR ?? 0.5) * 100),
@@ -73,7 +73,7 @@ export function curveLUT(points) {
 }
 
 // Which keys a preset carries (never crop, AI layers or noise settings).
-export const PRESET_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'vibrance', 'saturation', 'curve', 'hsl', 'sharpen', 'vignette'];
+export const PRESET_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'clarity', 'vibrance', 'saturation', 'curve', 'hsl', 'sharpen', 'vignette'];
 
 export const BUILTIN_PRESETS = [
   { name: 'Clean Pop', builtin: true, settings: { contrast: 15, highlights: -30, shadows: 25, whites: 10, blacks: -8, vibrance: 20, sharpen: 35 } },
