@@ -63,11 +63,30 @@ async function openFolder(folder) {
 }
 
 async function importFolder() {
-  const f = await sl.pickFolder();
-  if (!f) return;
-  S.state = await sl.getState();
-  await openFolder(f);
+  const r = await sl.pickFolder();
+  if (r) await afterImport(r);
 }
+
+async function afterImport({ folder, file }) {
+  S.state = await sl.getState();
+  await openFolder(folder);
+  if (file) {
+    const i = S.photos.findIndex((ph) => ph.file === file);
+    if (i >= 0) { S.selected.clear(); selectPhoto(i, {}); }
+  }
+}
+
+// Drag a folder or RAW/DNG files onto the window to import them.
+document.addEventListener('dragover', (e) => { e.preventDefault(); });
+document.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const files = [...(e.dataTransfer?.files || [])];
+  let last = null;
+  for (const f of files) {
+    try { last = await sl.addPath(sl.pathForFile(f)); } catch (err) { status(String(err.message || err).replace(/^.*Error: /, '')); }
+  }
+  if (last) await afterImport(last);
+});
 
 function visible() {
   return S.photos.map((ph, i) => ({ ph, i })).filter(({ ph }) => {

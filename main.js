@@ -252,16 +252,29 @@ app.whenReady().then(async () => {
   const h = (name, fn) => ipcMain.handle(name, (e, ...a) => fn(BrowserWindow.fromWebContents(e.sender), ...a));
   h('state:get', () => loadState());
   h('state:set', async (w, patch) => { const s = await loadState(); Object.assign(s, patch); await saveState(s); return s; });
-  h('folder:pick', async (w) => {
-    const r = await dialog.showOpenDialog(w, { properties: ['openDirectory'], title: 'Import a folder of photos' });
-    if (r.canceled || !r.filePaths[0]) return null;
+  // Import a folder, or one or more RAW files (their folder is added and the file is shown).
+  async function addImport(p) {
+    const st = await fsp.stat(p);
+    let folder = p, file = null;
+    if (!st.isDirectory()) {
+      if (!RAW_EXT.includes(path.extname(p).toLowerCase())) throw new Error('Not a RAW file: ' + path.basename(p));
+      folder = path.dirname(p); file = p;
+    }
     const s = await loadState();
-    const f = r.filePaths[0];
-    if (!s.folders.includes(f)) s.folders.push(f);
-    s.lastFolder = f;
-    await saveState(s); allowedRoots.add(path.resolve(f));
-    return f;
+    if (!s.folders.includes(folder)) s.folders.push(folder);
+    s.lastFolder = folder;
+    await saveState(s); allowedRoots.add(path.resolve(folder));
+    return { folder, file };
+  }
+  h('folder:pick', async (w) => {
+    const r = await dialog.showOpenDialog(w, {
+      properties: ['openDirectory', 'openFile'], title: 'Import a folder or a RAW / DNG photo',
+      filters: [{ name: 'RAW photos', extensions: RAW_EXT.map((e) => e.slice(1)).flatMap((e) => [e, e.toUpperCase()]) }],
+    });
+    if (r.canceled || !r.filePaths[0]) return null;
+    return addImport(r.filePaths[0]);
   });
+  h('folder:add', (w, p) => addImport(String(p)));
   h('folder:remove', async (w, f) => { const s = await loadState(); s.folders = s.folders.filter((x) => x !== f); if (s.lastFolder === f) s.lastFolder = s.folders[0] || null; await saveState(s); allowedRoots.delete(path.resolve(f)); return s; });
   h('folder:list', (w, f) => { if (!allowedRoots.has(path.resolve(f))) throw new Error('folder not imported'); return listFolder(f); });
   h('photo:thumb', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return thumbnail(file); });

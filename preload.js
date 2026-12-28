@@ -1,5 +1,5 @@
 // The only bridge between the window and Node. Each call maps to one ipcMain handler in main.js.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const call = (name) => (...args) => ipcRenderer.invoke(name, ...args);
 
@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('sl', {
   getState: call('state:get'),
   setState: call('state:set'),
   pickFolder: call('folder:pick'),
+  addPath: call('folder:add'),
+  pathForFile: (f) => webUtils.getPathForFile(f),
   removeFolder: call('folder:remove'),
   listFolder: call('folder:list'),
   thumb: call('photo:thumb'),

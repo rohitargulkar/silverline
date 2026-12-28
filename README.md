@@ -2,7 +2,7 @@
 
 A personal RAW photo editor for the Mac. It has a Library module (rate, flag, filter), a Develop module (sliders, curve, HSL, crop), export, and an **AI object edit** that changes only the part you brush.
 
-Built for Sony a6400 `.ARW`. Other RAW formats that macOS can read (CR3, NEF, DNG, …) should also open. Those are untested.
+Built for Sony a6400 `.ARW`, and opens `.DNG` too (tested with an iPhone ProRAW DNG). Other RAW formats that macOS can read (CR3, NEF, …) should also open; those are untested. Import a folder, pick single RAW/DNG files, or drag files or folders onto the window.
 
 ![Develop module](docs/develop.png)
 
