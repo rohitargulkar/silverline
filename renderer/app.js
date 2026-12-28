@@ -574,17 +574,25 @@ function panel(title, build, { id, open = true, right } = {}) {
 }
 
 const fmtSigned = (v) => (v > 0 ? '+' : '') + v;
-function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigned, track, onDone }) {
-  const range = el('input', { type: 'range', min, max, step });
+// Temp slider scale: 2000 K at the left, 5500 K (daylight) in the middle, 50000 K at the right,
+// log-spaced on each side, so the useful 2500–10000 K range gets most of the track.
+const TEMP_MID = 5500;
+const tempScale = {
+  toPos: (K) => (K <= TEMP_MID ? 500 * Math.log(K / 2000) / Math.log(TEMP_MID / 2000) : 500 + 500 * Math.log(K / TEMP_MID) / Math.log(50000 / TEMP_MID)),
+  fromPos: (p) => Math.round((p <= 500 ? 2000 * Math.pow(TEMP_MID / 2000, p / 500) : TEMP_MID * Math.pow(50000 / TEMP_MID, (p - 500) / 500)) / 50) * 50,
+};
+
+function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigned, track, onDone, scale }) {
+  const range = scale ? el('input', { type: 'range', min: 0, max: 1000, step: 1 }) : el('input', { type: 'range', min, max, step });
   const num = el('input', { type: 'text' });
   const lab = el('label', { title: 'Double-click to reset' }, label);
   const row = el('div', { class: 'sl ' + cls }, lab, range, num);
   if (track) row.style.setProperty('--trk', track);
   const get = () => getPath(S.dev.settings, k);
-  const show = () => { const v = S.dev ? get() : 0; range.value = v; num.value = fmt(+(+v).toFixed(step < 1 ? 2 : 0)); };
+  const show = () => { const v = S.dev ? get() : 0; range.value = scale ? scale.toPos(clamp(+v || min, min, max)) : v; num.value = fmt(+(+v).toFixed(step < 1 ? 2 : 0)); };
   const set = (v) => { setPath(S.dev.settings, k, clamp(+v, min, max)); show(); requestRender(); };
   const done = () => { commit(`${label} ${fmt(+(+get()).toFixed(step < 1 ? 2 : 0))}`); onDone && onDone(); };
-  range.addEventListener('input', () => S.dev && set(range.value));
+  range.addEventListener('input', () => S.dev && set(scale ? scale.fromPos(+range.value) : range.value));
   range.addEventListener('change', () => S.dev && done());
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = parseFloat(num.value); if (!isNaN(v)) { set(v); done(); } num.blur(); } if (e.key === 'Escape') { show(); num.blur(); } });
   lab.addEventListener('dblclick', () => { if (!S.dev) return; set(getPath(S.dev.base, k)); done(); });
@@ -684,7 +692,7 @@ function renderRight() {
     b.append(el('div', { class: 'row' }, el('span', { class: 'sub', style: 'margin:0;flex:1' }, 'White Balance'),
       el('button', { 'data-tool': 'wb', class: S.tool === 'wb' ? 'on' : '', title: 'White balance picker (W)', onclick: () => setTool('wb') }, '◎ Pick'),
       el('button', { onclick: () => { S.dev.settings.temp = S.dev.base.temp; S.dev.settings.tint = S.dev.base.tint; syncControls(); requestRender(); commit('White Balance: As Shot'); } }, 'As Shot')));
-    slider(b, { k: 'temp', label: 'Temp', min: 2000, max: 50000, step: 50, cls: 'wb-temp', fmt: (v) => String(v) });
+    slider(b, { k: 'temp', label: 'Temp', min: 2000, max: 50000, step: 50, cls: 'wb-temp', fmt: (v) => String(v), scale: tempScale });
     slider(b, { k: 'tint', label: 'Tint', min: -150, max: 150, cls: 'wb-tint' });
     b.append(el('div', { class: 'sub' }, 'Tone'));
     slider(b, { k: 'exposure', label: 'Exposure', min: -5, max: 5, step: 0.01, fmt: (v) => (v > 0 ? '+' : '') + v.toFixed(2) });
