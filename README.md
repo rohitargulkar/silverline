@@ -10,8 +10,13 @@ Built for Sony a6400 `.ARW`, and opens `.DNG` too (tested with an iPhone ProRAW 
 
 ## Run it
 
+Mac only. You need [Node.js](https://nodejs.org) and Apple's Command Line Tools (`xcode-select --install`). In Terminal:
+
 ```bash
-cd ~/raw-editor && npm start
+git clone https://github.com/rohitargulkar/silverline
+cd silverline
+npm install
+npm start
 ```
 
 The first start compiles the small Swift helper (`bin/rawtool`), which takes a few seconds. Then click **Import Folder…** and pick a folder of RAW files.
