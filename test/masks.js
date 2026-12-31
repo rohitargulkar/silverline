@@ -28,7 +28,7 @@ const ok = (c, m) => { console.log(`  ${c ? 'ok  ' : 'FAIL'} ${m}`); if (!c) fai
     await c.waitFor(`__sl.S.dev && __sl.pipeline.src.preview && document.querySelector('#right .panel')`, 30000);
     await sleep(500);
 
-    console.log('Subject mask (Apple Vision)');
+    console.log(process.platform === 'win32' ? 'Subject mask (Claude; no Apple Vision on Windows)' : 'Subject mask (Apple Vision)');
     let t0 = Date.now();
     ok(await click('Subject'), 'Subject button found');
     await c.waitFor(`__sl.S.dev.settings.masks.length === 1`, 60000);
@@ -68,7 +68,7 @@ const ok = (c, m) => { console.log(`  ${c ? 'ok  ' : 'FAIL'} ${m}`); if (!c) fai
       const [a, b] = await Promise.all(__sl.S.dev.settings.masks.map((m) => f(m.file)));
       let i = 0, u = 0; for (let k = 0; k < a.length; k += 4) { const A = a[k] > 127, B = b[k] > 127; i += A && B; u += A || B; } return i / u;
     })()`);
-    ok(iou > 0.6, `object mask overlaps the Vision subject mask: IoU ${iou.toFixed(2)}`);
+    ok(iou > 0.6, `object mask overlaps the Subject mask: IoU ${iou.toFixed(2)}`);
     await sleep(300); await c.screenshot(path.join(SHOTS, '2-object-mask.png'));
 
     console.log('Brush feather + AI edit in the background (fake ChatGPT, 6 s)');

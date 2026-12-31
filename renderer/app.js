@@ -8,14 +8,19 @@ import { runAutoEdit } from './autoedit.js';
 import { icon } from './icons.js';
 const sl = window.sl;
 const $ = (s, el = document) => el.querySelector(s);
+// Shortcut labels: Mac symbols on the Mac, Ctrl / Shift / Alt on Windows (the keys work either way).
+const IS_WIN = /Win/i.test(navigator.platform);
+const keys = (s) => (IS_WIN && typeof s === 'string'
+  ? s.replace(/⇧⌘/g, 'Ctrl+Shift+').replace(/⌘⇧/g, 'Ctrl+Shift+').replace(/⌘/g, 'Ctrl+').replace(/⇧/g, 'Shift+').replace(/⌥/g, 'Alt').replace(/\bReturn\b/g, 'Enter')
+  : s);
 const el = (tag, props = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k === 'class') e.className = v; else if (k === 'style') e.style.cssText = v;
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = v;
-    else e.setAttribute(k, v);
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = keys(v);
+    else e.setAttribute(k, keys(v));
   }
-  for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(c));
+  for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(keys(String(c))));
   return e;
 };
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -33,7 +38,7 @@ const octx = overlay.getContext('2d');
 
 // ---------------- toast / status ----------------
 let toastTimer;
-function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms); }
+function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = keys(msg); t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms); }
 let statusTimer;
 function status(msg) {
   clearTimeout(statusTimer);
@@ -1306,7 +1311,7 @@ function renderToolbar() {
   $('#actions .primary').disabled = !ph;
   $('#modules [data-mod=develop]').disabled = !ph;
   for (const b of document.querySelectorAll('#modules button')) b.setAttribute('aria-pressed', b.classList.contains('on'));
-  $('#guidance').textContent = S.tool === 'crop' ? 'Drag to crop  ·  Return to finish' : S.tool === 'brush' ? 'Paint to select  ·  [ ] Resize  ·  ⌥ Erase' : S.tool === 'wb' ? 'Click a neutral gray area' : '';
+  $('#guidance').textContent = keys(S.tool === 'crop' ? 'Drag to crop  ·  Return to finish' : S.tool === 'brush' ? 'Paint to select  ·  [ ] Resize  ·  ⌥ Erase' : S.tool === 'wb' ? 'Click a neutral gray area' : '');
   if (library) {
     const size = el('input', { type:'range', min:120, max:360, 'aria-label':'Thumbnail size', value:parseInt(getComputedStyle($('#grid')).getPropertyValue('--cell')) || 210 });
     size.addEventListener('input', () => $('#grid').style.setProperty('--cell', size.value + 'px'));

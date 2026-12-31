@@ -69,6 +69,8 @@ async function info(file) {
   const flip = +(get(/^Image flip:\s*(\d+)/m) || 0);
   if (os) { let w = +os[1], h = +os[2]; if (flip === 5 || flip === 6) [w, h] = [h, w]; out.width = w; out.height = h; out.rawWidth = w; out.rawHeight = h; }
   out.orientation = flip === 3 ? 3 : flip === 5 ? 8 : flip === 6 ? 6 : 1;
+  // DNGs (e.g. iPhone ProRAW) store how much to brighten the raw data; Apple's reader applies it, so do the same.
+  const be = get(/^Baseline exposure:\s*(-?[\d.]+)/m); if (be != null && !isNaN(+be)) out.baselineExposure = +be;
   out.asShotTemp = asShotTemp(txt) || 5500;
   out.asShotTint = 0;
   // LibRaw's noise reduction is slower than Apple's, so default to off (the sliders still work).
@@ -85,9 +87,17 @@ function toHalf(v) {
   if (e <= 0) return s; if (e >= 31) return s | 0x7c00;
   return s | (e << 10) | ((m + 0x1000) >>> 13 > 0x3ff ? 0x3ff : (m + 0x1000) >>> 13);
 }
-const HALF = new Uint16Array(65536);
-// x1.19 (+0.25 EV) puts LibRaw's linear output at the same brightness as Apple's decoder on the Mac.
-for (let i = 0; i < 65536; i++) HALF[i] = toHalf((i / 65535) * 1.19);
+// x1.19 (+0.25 EV) puts LibRaw's linear output at the same brightness as Apple's decoder on the Mac;
+// a DNG's baseline exposure is added on top. One lookup table per brightness.
+const tables = new Map();
+function halfTable(ev) {
+  if (!tables.has(ev)) {
+    const k = 1.19 * Math.pow(2, ev), T = new Uint16Array(65536);
+    for (let i = 0; i < 65536; i++) T[i] = toHalf((i / 65535) * k);
+    tables.set(ev, T);
+  }
+  return tables.get(ev);
+}
 
 // decode <raw> → "SLRW" file: magic, u32 width, u32 height, RGBA half floats, linear sRGB, upright.
 async function decode(file, outPath, maxPx, lumaNR, colorNR) {
@@ -116,7 +126,7 @@ async function decode(file, outPath, maxPx, lumaNR, colorNR) {
   const dst = new Uint16Array(out.buffer, out.byteOffset + 12, w * h * 4);
   const src = ppm.subarray(pos);
   const at = (x, y, c) => { const i = ((y * W + x) * 3 + c) * 2; return (src[i] << 8) | src[i + 1]; };
-  const ONE = toHalf(1);
+  const ONE = toHalf(1), HALF = halfTable(meta.baselineExposure || 0);
   if (k === 1) {
     for (let i = 0, n = W * H; i < n; i++) {
       dst[i * 4] = HALF[(src[i * 6] << 8) | src[i * 6 + 1]];

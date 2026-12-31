@@ -1,7 +1,7 @@
 // Silverline: main (Node) process.
 // Owns files, the RAW helper (Swift on Mac, LibRaw + Windows Imaging on Windows), sidecars, presets,
 // export encoding and the AI (Codex, Claude) calls.
-const { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, net, shell, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -109,7 +109,8 @@ async function info(file) {
 async function decode(file, maxPx, lumaNR, colorNR) {
   await fsp.mkdir(cacheDir(), { recursive: true });
   const st = await fsp.stat(file);
-  const key = hash([file, st.mtimeMs, maxPx, lumaNR, colorNR].join('|'));
+  // The last part changes whenever the Windows decoder's output changes, so old cached decodes are not reused.
+  const key = hash([file, st.mtimeMs, maxPx, lumaNR, colorNR, WIN ? 'libraw-2' : ''].join('|'));
   const out = path.join(cacheDir(), key + '.bin');
   if (!fs.existsSync(out)) {
     const tmp = out + '.part';
@@ -348,6 +349,8 @@ function createWindow() {
 // Show as "Silverline" (not "Electron") in the Windows taskbar and task list.
 app.setName('Silverline');
 if (WIN) app.setAppUserModelId('Silverline.RawEditor');
+// Windows: no File/Edit/View menu bar; Silverline has its own top bar (and Alt is the brush's erase key).
+if (WIN) Menu.setApplicationMenu(null);
 
 // Tests run against a separate profile so they never touch your real library.
 if (process.env.SILVERLINE_PROFILE) app.setPath('userData', process.env.SILVERLINE_PROFILE);
@@ -481,13 +484,12 @@ app.whenReady().then(async () => {
   h('shell:reveal', (w, p) => shell.showItemInFolder(p));
   h('ai:available', async () => {
     const codex = findCodex();
-    if (!codex) return { ok: false, why: 'Codex not found (comes with the ChatGPT app).' };
-    try {
-      const s = await run(codex, ['login', 'status']);
-      if (!/chatgpt/i.test(s)) return { ok: false, why: 'Codex is not signed in with your ChatGPT account. Run: codex login' };
-      return { ok: true, why: s.trim() };
-    }
-    catch (e) { return { ok: false, why: e.message }; }
+    if (!codex) return { ok: false, why: WIN ? 'Codex not found (install the Codex app from the Microsoft Store).' : 'Codex not found (comes with the ChatGPT app).' };
+    // Codex prints its sign-in state on stdout on the Mac but on stderr on Windows: read both.
+    const s = await new Promise((res) => execFile(codex, ['login', 'status'], { windowsHide: true, shell: /\.(cmd|bat)$/i.test(codex) },
+      (e, so, se) => res(String(so || '') + String(se || ''))));
+    if (!/logged in using chatgpt/i.test(s)) return { ok: false, why: `Codex is not signed in with your ChatGPT account. Run: "${codex}" login` };
+    return { ok: true, why: s.trim() };
   });
   h('ai:edit', (w, req) => aiEdit(w, req));
   h('ai:cancel', () => { if (aiProc) aiProc.kill('SIGTERM'); return true; });

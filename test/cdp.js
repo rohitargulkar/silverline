@@ -11,6 +11,11 @@ async function connect(port = 9333) {
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   let id = 0; const waiting = new Map(); const logs = [];
+  // Node's built-in WebSocket does not keep the process alive by itself: without this, Node quits
+  // in the middle of a long step (exit 0, nothing printed) while it waits for the window's answer.
+  const alive = setInterval(() => {}, 1000);
+  // If the window closes or crashes, fail the waiting steps instead of hanging.
+  ws.onclose = () => { clearInterval(alive); for (const [, r] of waiting) r({ error: { message: 'the app window closed' } }); waiting.clear(); };
   ws.onmessage = (m) => {
     const d = JSON.parse(m.data);
     if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
@@ -21,6 +26,7 @@ async function connect(port = 9333) {
   await send('Runtime.enable');
   const evaluate = async (expr) => {
     const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.error) throw new Error(r.error.message);
     if (r.result?.exceptionDetails) throw new Error(r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text);
     return r.result?.result?.value;
   };
@@ -36,6 +42,6 @@ async function connect(port = 9333) {
     while (Date.now() - t < ms) { if (await evaluate(expr)) return true; await new Promise((r) => setTimeout(r, 150)); }
     throw new Error('timed out waiting for ' + expr);
   };
-  return { send, evaluate, screenshot, key, mouse, waitFor, logs, close: () => ws.close() };
+  return { send, evaluate, screenshot, key, mouse, waitFor, logs, close: () => { clearInterval(alive); ws.close(); } };
 }
 module.exports = { connect };
