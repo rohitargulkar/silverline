@@ -2,3 +2,4 @@ node_modules/
 bin/
 samples/
 .DS_Store
+vendor/

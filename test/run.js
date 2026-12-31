@@ -21,7 +21,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // Test sidecars go to a copy so the sample folder stays clean.
   const folder = path.join(OUT, 'photos'); fs.mkdirSync(folder); fs.copyFileSync(path.join(SAMPLES, raw), path.join(folder, raw));
   fs.writeFileSync(path.join(PROFILE, 'state.json'), JSON.stringify({ folders: [folder], lastFolder: folder, export: { dir: EXPORTS, format: 'jpeg', quality: 90, bits: 8, sizeMode: 'full' } }));
-  execFileSync('npm', ['run', '-s', 'build-native'], { cwd: ROOT });
+  execFileSync(process.execPath, [path.join(ROOT, 'native', 'build.js')], { cwd: ROOT });
 
   const electron = require('electron');
   const app = spawn(electron, [ROOT, '--remote-debugging-port=9339'], { env: { ...process.env, SILVERLINE_PROFILE: PROFILE }, stdio: 'ignore' });
@@ -81,11 +81,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     };
     let files = await doExport({ format: 'jpeg' });
     const jpg = files.find((f) => f.endsWith('.jpg'));
-    const dims = (f) => { const o = execFileSync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', '-g', 'bitsPerSample', path.join(EXPORTS, f)]).toString(); return { w: +o.match(/pixelWidth: (\d+)/)[1], h: +o.match(/pixelHeight: (\d+)/)[1], bits: +(o.match(/bitsPerSample: (\d+)/) || [0, 0])[1] }; };
+    const dims = (f) => {
+      if (process.platform === 'win32') { const m = JSON.parse(execFileSync(path.join(ROOT, 'bin', 'wictool.exe'), ['meta', path.join(EXPORTS, f)]).toString()); return { w: m.width, h: m.height, bits: m.bitsPerSample }; }
+      const o = execFileSync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', '-g', 'bitsPerSample', path.join(EXPORTS, f)]).toString(); return { w: +o.match(/pixelWidth: (\d+)/)[1], h: +o.match(/pixelHeight: (\d+)/)[1], bits: +(o.match(/bitsPerSample: (\d+)/) || [0, 0])[1] }; };
     const crop = await c.evaluate(`__sl.S.dev.settings.crop`);
     const dj = jpg && dims(jpg);
     ok(!!jpg && Math.abs(dj.w - dj.h) <= 2, `full-size JPEG exported, square crop ${dj && dj.w}×${dj && dj.h} (angle ${crop.angle}°)`);
-    const exif = jpg ? JSON.parse(execFileSync(path.join(ROOT, 'bin', 'rawtool'), ['info', path.join(EXPORTS, jpg)]).toString()) : {};
+    const exif = !jpg ? {} : process.platform === 'win32'
+      ? JSON.parse(execFileSync(path.join(ROOT, 'bin', 'wictool.exe'), ['meta', path.join(EXPORTS, jpg)]).toString())
+      : JSON.parse(execFileSync(path.join(ROOT, 'bin', 'rawtool'), ['info', path.join(EXPORTS, jpg)]).toString());
     ok(exif.model === 'ILCE-6400' || !!exif.model, `camera EXIF copied (${exif.make} ${exif.model}, ISO ${exif.iso}, ${exif.lens})`);
     files = await doExport({ format: 'tiff', bits: 16, sizeMode: 'long', longEdge: 1200 });
     const tif = files.find((f) => f.endsWith('.tif'));

@@ -1,5 +1,6 @@
 // Silverline: main (Node) process.
-// Owns files, the Swift RAW helper, sidecars, presets, export encoding and the AI (Codex) call.
+// Owns files, the RAW helper (Swift on Mac, LibRaw + Windows Imaging on Windows), sidecars, presets,
+// export encoding and the AI (Codex, Claude) calls.
 const { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -12,6 +13,10 @@ const { pathToFileURL } = require('url');
 const RAW_EXT = ['.arw', '.cr2', '.cr3', '.nef', '.nrw', '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw'];
 const SIDE_DIR = '.silverline';
 const RAWTOOL = path.join(__dirname, 'bin', 'rawtool');
+// Windows: LibRaw + Windows Imaging instead of the Mac's Swift helper (same inputs and outputs).
+const WIN = process.platform === 'win32' ? require('./native/win') : null;
+// A .cmd launcher (npm installs) needs a shell on Windows; real .exe files do not.
+const spawnTool = (cmd, args, opts) => spawn(cmd, args, { windowsHide: true, ...opts, shell: /\.(cmd|bat)$/i.test(cmd) });
 
 const userDir = () => app.getPath('userData');
 const cacheDir = () => path.join(userDir(), 'cache');
@@ -44,10 +49,12 @@ const layerDir = (file) => path.join(path.dirname(file), SIDE_DIR, path.basename
 
 // Only files under folders the user imported (plus our own cache) may be served to the window.
 let allowedRoots = new Set();
+// Windows paths ignore upper/lower case, so compare them in lower case there.
+const normPath = (p) => (WIN ? path.resolve(p).toLowerCase() : path.resolve(p));
 function isAllowed(p) {
-  const r = path.resolve(p);
-  if (r.startsWith(userDir() + path.sep)) return true;
-  for (const root of allowedRoots) if (r.startsWith(root + path.sep)) return true;
+  const r = normPath(p);
+  if (r.startsWith(normPath(userDir()) + path.sep)) return true;
+  for (const root of allowedRoots) if (r.startsWith(normPath(root) + path.sep)) return true;
   return false;
 }
 
@@ -85,13 +92,16 @@ async function thumbnail(file) {
   await fsp.mkdir(thumbDir(), { recursive: true });
   const st = await fsp.stat(file);
   const out = path.join(thumbDir(), hash(file + st.mtimeMs) + '.jpg');
-  if (!fs.existsSync(out)) await run(RAWTOOL, ['thumb', file, out, '640']);
+  if (!fs.existsSync(out)) {
+    if (WIN) await WIN.thumb(file, out, 640);
+    else await run(RAWTOOL, ['thumb', file, out, '640']);
+  }
   return out;
 }
 
 const infoCache = new Map();
 async function info(file) {
-  if (!infoCache.has(file)) infoCache.set(file, JSON.parse(await run(RAWTOOL, ['info', file])));
+  if (!infoCache.has(file)) infoCache.set(file, WIN ? await WIN.info(file) : JSON.parse(await run(RAWTOOL, ['info', file])));
   return infoCache.get(file);
 }
 
@@ -103,7 +113,8 @@ async function decode(file, maxPx, lumaNR, colorNR) {
   const out = path.join(cacheDir(), key + '.bin');
   if (!fs.existsSync(out)) {
     const tmp = out + '.part';
-    await run(RAWTOOL, ['decode', file, tmp, String(maxPx), String(lumaNR), String(colorNR)]);
+    if (WIN) await WIN.decode(file, tmp, maxPx, lumaNR, colorNR);
+    else await run(RAWTOOL, ['decode', file, tmp, String(maxPx), String(lumaNR), String(colorNR)]);
     await fsp.rename(tmp, out);
     pruneCache().catch(() => {});
   }
@@ -124,7 +135,21 @@ async function pruneCache() {
 }
 
 // ---------- AI object edit through Codex (ChatGPT plan, no API key) ----------
+let winCodex;
 function findCodex() {
+  if (WIN) {
+    // The Codex app from the Microsoft Store keeps codex.exe in its (versioned) install folder.
+    if (winCodex === undefined) {
+      winCodex = null;
+      try {
+        const loc = require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-Command', '(Get-AppxPackage -Name OpenAI.Codex).InstallLocation'], { windowsHide: true }).toString().trim().split(/\r?\n/)[0];
+        const exe = loc && path.join(loc, 'app', 'resources', 'codex.exe');
+        if (exe && fs.existsSync(exe)) winCodex = exe;
+      } catch {}
+      if (!winCodex) winCodex = [path.join(process.env.APPDATA || '', 'npm', 'codex.cmd')].find((c) => fs.existsSync(c)) || null;
+    }
+    return winCodex;
+  }
   const candidates = [
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
     '/Applications/Codex.app/Contents/Resources/codex',
@@ -138,6 +163,7 @@ function findCodex() {
 // ---------- masks ----------
 // Apple Vision on this Mac: people / main subject. Returns one grey PNG (base64) per instance.
 async function visionMasks(pngB64, kind) {
+  if (WIN) return []; // no Apple Vision on Windows: the caller asks Claude to outline it instead
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-mask-'));
   try {
     const inp = path.join(work, 'in.png');
@@ -150,6 +176,19 @@ async function visionMasks(pngB64, kind) {
 }
 
 function findClaude() {
+  if (WIN) {
+    const home = os.homedir(), c = [path.join(home, '.local', 'bin', 'claude.exe'), path.join(process.env.APPDATA || '', 'npm', 'claude.cmd')];
+    // The copy of Claude Code that comes with the Claude desktop app (newest version folder).
+    const base = path.join(process.env.LOCALAPPDATA || '', 'Claude-Data');
+    try {
+      for (const d of fs.readdirSync(base)) {
+        const cc = path.join(base, d, 'claude-code');
+        for (const v of fs.readdirSync(cc).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })))
+          for (const h of fs.readdirSync(path.join(cc, v))) c.push(path.join(cc, v, h, 'claude.exe'));
+      }
+    } catch {}
+    return c.find((p) => fs.existsSync(p)) || null;
+  }
   const c = [path.join(os.homedir(), '.local/bin/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude', path.join(os.homedir(), '.claude/local/claude')];
   return c.find((p) => fs.existsSync(p)) || null;
 }
@@ -194,7 +233,7 @@ async function runClaude(content, model = 'sonnet', minutes = 3) {
     '--tools', '', '--strict-mcp-config', '--setting-sources', 'project', '--no-session-persistence'];
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'silverline-claude-'));
   return new Promise((resolve, reject) => {
-    const proc = spawn(claude, args, { cwd: work, env }); claudeProcs.add(proc);
+    const proc = spawnTool(claude, args, { cwd: work, env }); claudeProcs.add(proc);
     let out = '', err = '';
     const timer = setTimeout(() => proc.kill('SIGTERM'), minutes * 60 * 1000);
     proc.stdout.on('data', (d) => (out += d)); proc.stderr.on('data', (d) => (err += d));
@@ -249,7 +288,7 @@ async function aiEdit(win, { contextPng, cropPng, maskPng, prompt }) {
     const started = Date.now();
     // Subscription only: strip any API key so Codex can't fall back to billed API calls.
     const env = { ...process.env }; delete env.OPENAI_API_KEY; delete env.CODEX_API_KEY; delete env.OPENAI_BASE_URL;
-    const proc = spawn(codex, args, { cwd: work, env });
+    const proc = spawnTool(codex, args, { cwd: work, env });
     aiProc = proc;
     let threadId = null, buf = '', errText = '', lastMsg = '';
     const timer = setTimeout(() => { proc.kill('SIGTERM'); }, 6 * 60 * 1000);
@@ -295,12 +334,20 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 1500, height: 940, minWidth: 1100, minHeight: 700,
     backgroundColor: '#19191b', title: 'Silverline',
+    icon: fs.existsSync(path.join(__dirname, 'assets', 'silverline.ico')) ? path.join(__dirname, 'assets', 'silverline.ico') : undefined,
     titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 21 },
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: !process.env.SILVERLINE_PROFILE },
+    // Test runs (separate profile): open off-screen, without taking focus or a taskbar button.
+    ...(process.env.SILVERLINE_PROFILE ? { show: false, x: -5000, y: 0, skipTaskbar: true } : {}),
   });
+  if (process.env.SILVERLINE_PROFILE) win.showInactive();
   win.loadURL('sl://app/index.html');
   return win;
 }
+
+// Show as "Silverline" (not "Electron") in the Windows taskbar and task list.
+app.setName('Silverline');
+if (WIN) app.setAppUserModelId('Silverline.RawEditor');
 
 // Tests run against a separate profile so they never touch your real library.
 if (process.env.SILVERLINE_PROFILE) app.setPath('userData', process.env.SILVERLINE_PROFILE);
@@ -379,13 +426,14 @@ app.whenReady().then(async () => {
   h('auto:cancel', () => { for (const p of claudeProcs) p.kill('SIGTERM'); return true; });
   h('mask:claudeAvailable', async () => {
     const c = findClaude(); if (!c) return { ok: false, why: 'Claude Code is not installed.' };
-    try {
-      const env = { ...process.env }; delete env.ANTHROPIC_API_KEY;
-      const st = JSON.parse(await run(c, ['auth', 'status'], { env }));
-      if (!st.loggedIn) return { ok: false, why: 'Claude Code is not signed in. Run: claude, then /login' };
-      if (st.authMethod !== 'claude.ai') return { ok: false, why: 'Claude Code is signed in with an API key, not your Claude subscription. Run: claude, then /login' };
-      return { ok: true, why: 'Signed in with your Claude account' };
-    } catch { return { ok: true, why: '' }; }
+    const env = { ...process.env }; delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; delete env.ANTHROPIC_BASE_URL;
+    // `auth status` exits with an error when signed out, but still prints its JSON.
+    const out = await new Promise((res) => execFile(c, ['auth', 'status'], { env, windowsHide: true, shell: /\.(cmd|bat)$/i.test(c) }, (e, so) => res(String(so || ''))));
+    let st; try { st = JSON.parse(out); } catch { return { ok: true, why: '' }; }
+    const how = `"${c}" auth login`;
+    if (!st.loggedIn) return { ok: false, why: `Claude Code is not signed in. Run: ${how}` };
+    if (st.authMethod !== 'claude.ai') return { ok: false, why: `Claude Code is signed in with an API key, not your Claude subscription. Run: ${how}` };
+    return { ok: true, why: 'Signed in with your Claude account' };
   });
   h('mask:save', async (w, file, id, pngB64) => {
     if (!isAllowed(file)) throw new Error('not allowed');
@@ -423,7 +471,10 @@ app.whenReady().then(async () => {
     header.write('SLPX', 0); header.writeUInt32LE(width, 4); header.writeUInt32LE(height, 8); header.writeUInt32LE(bits, 12);
     const tmp = path.join(os.tmpdir(), `silverline-${process.pid}-${Date.now()}.bin`);
     await fsp.writeFile(tmp, Buffer.concat([header, Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength)]));
-    try { await run(RAWTOOL, ['encode', tmp, out, format, String(quality), String(bits), source]); }
+    try {
+      if (WIN) await WIN.encode(tmp, out, format, quality, bits, source);
+      else await run(RAWTOOL, ['encode', tmp, out, format, String(quality), String(bits), source]);
+    }
     finally { fsp.unlink(tmp).catch(() => {}); }
     return out;
   });

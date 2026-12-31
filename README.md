@@ -10,17 +10,41 @@ Built for Sony a6400 `.ARW`, and opens `.DNG` too (tested with an iPhone ProRAW 
 
 ## Run it
 
-Mac only. You need [Node.js](https://nodejs.org) and Apple's Command Line Tools (`xcode-select --install`). In Terminal:
+### Mac
+
+You need [Node.js](https://nodejs.org) and Apple's Command Line Tools (`xcode-select --install`). In Terminal:
 
 ```bash
-git clone https://github.com/rohitargulkar/silverline
+git clone https://github.com/rohitargulkar/silverline.git
 cd silverline
 npm install
 npm start
 ```
 
-The first start compiles the small Swift helper (`bin/rawtool`), which takes a few seconds. Then click **Import Folder…** and pick a folder of RAW files.
+The first start compiles the small Swift helper (`bin/rawtool`, needs the Xcode Command Line Tools), which takes a few seconds.
 
+### Windows
+
+Needs [Node.js](https://nodejs.org) and Microsoft's free **Raw Image Extension** from the Microsoft Store (for thumbnails).
+
+```powershell
+git clone https://github.com/rohitargulkar/silverline.git
+cd silverline
+npm install
+npm run get-libraw
+npm start
+```
+
+- `npm run get-libraw` downloads LibRaw's official Windows tools (about 3 MB, checksum-checked) into `vendor\libraw`. They read the RAW files in full 16-bit quality.
+- The first start builds `bin\wictool.exe` with the C# compiler that comes with Windows. It makes thumbnails and writes JPEG, PNG and TIFF.
+- To add **Silverline** to the Start menu with its own icon, run `powershell -ExecutionPolicy Bypass -File native\make-shortcut.ps1`. Pin that shortcut, not `electron.exe`: Electron started on its own opens an empty window.
+- On Windows, Subject and People masks are outlined by Claude, because Apple's on-device detection is Mac-only.
+
+### Then
+
+Click **Import Folder…** and pick a folder of RAW files.
+
+**AI features:** AI Object Edit uses the Codex app, signed in with ChatGPT. Masks and Auto Edit use Claude Code, signed in with your Claude account (`claude`, then `/login`). Neither uses an API key.
 ## What's in this version
 
 | Module | Features |

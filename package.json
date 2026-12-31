@@ -4,7 +4,8 @@
   "description": "Personal RAW photo editor with masked AI object edits",
   "main": "main.js",
   "scripts": {
-    "build-native": "mkdir -p bin && swiftc -O native/rawtool.swift -o bin/rawtool",
+    "build-native": "node native/build.js",
+    "get-libraw": "node native/get-libraw.js",
     "start": "npm run build-native && electron .",
     "test": "node test/run.js"
   },

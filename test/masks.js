@@ -18,7 +18,7 @@ const ok = (c, m) => { console.log(`  ${c ? 'ok  ' : 'FAIL'} ${m}`); if (!c) fai
   const extra = process.argv[2];
   if (extra) fs.copyFileSync(extra, path.join(folder, 'Z_' + path.basename(extra)));
   fs.writeFileSync(path.join(PROFILE, 'state.json'), JSON.stringify({ folders: [folder], lastFolder: folder, export: {} }));
-  execFileSync('npm', ['run', '-s', 'build-native'], { cwd: ROOT });
+  execFileSync(process.execPath, [path.join(ROOT, 'native', 'build.js')], { cwd: ROOT });
   const app = spawn(require('electron'), [ROOT, '--remote-debugging-port=9339'], { env: { ...process.env, SILVERLINE_PROFILE: PROFILE, SILVERLINE_FAKE_AI: '6000' }, stdio: 'ignore' });
   const c = await connect(9339);
   const click = (txt, scope = '#right') => c.evaluate(`(() => { const b = [...document.querySelectorAll('${scope} button')].find(b => b.textContent.trim() === ${JSON.stringify(txt)}); if (!b) return false; b.click(); return true; })()`);

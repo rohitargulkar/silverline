@@ -703,7 +703,7 @@ function renderLeft() {
       const list = el('div', { class: 'list' });
       for (const f of S.state.folders) {
         list.append(el('div', { class: 'item' + (f === S.folder ? ' on' : ''), title: f, onclick: (e) => { if (!e.target.classList.contains('x')) openFolder(f); } },
-          icon('folder'), el('span', { class: 'grow' }, f.split('/').pop()),
+          icon('folder'), el('span', { class: 'grow' }, f.split(/[\\/]/).pop()),
           el('span', { class: 'x', title: 'Remove from library (files stay on disk)', onclick: async () => { S.state = await sl.removeFolder(f); if (f === S.folder) openFolder(S.state.lastFolder); else renderLeft(); } }, '✕')));
       }
       if (!S.state.folders.length) list.append(el('div', { class: 'hint' }, 'No folders yet.'));
@@ -1165,7 +1165,7 @@ async function addMaskToPhoto(file, kind, label, canvas) {
     toast(`${label} mask ready. Red shows what it covers (O hides it).`, 3500);
   } else {
     await appendToSidecar(file, 'masks', m, 'Mask: ' + label);
-    toast(`${label} mask added to ${file.split('/').pop()}`, 4000);
+    toast(`${label} mask added to ${file.split(/[\\/]/).pop()}`, 4000);
   }
 }
 
@@ -1261,7 +1261,7 @@ async function autoEditNow(style = '') {
       const hist = Array.isArray(side.history) && side.history.length ? side.history : [{ label: 'Import', settings: mergeSettings(defaults(info), {}) }];
       hist.push({ label: 'Auto edit (Claude)', settings: clone(r.settings) });
       await sl.writeSidecar(r.file, { settings: r.settings, history: hist, hIndex: hist.length - 1 });
-      toast(`Auto edit on ${r.file.split('/').pop()} done in ${secs} s. Open it to see.`, 5000);
+      toast(`Auto edit on ${r.file.split(/[\\/]/).pop()} done in ${secs} s. Open it to see.`, 5000);
     }
     say(`Done in ${secs} s.${extra}`);
   } catch (e) {
@@ -1310,7 +1310,7 @@ function renderToolbar() {
   if (library) {
     const size = el('input', { type:'range', min:120, max:360, 'aria-label':'Thumbnail size', value:parseInt(getComputedStyle($('#grid')).getPropertyValue('--cell')) || 210 });
     size.addEventListener('input', () => $('#grid').style.setProperty('--cell', size.value + 'px'));
-    bar.append(el('strong',{}, grid ? S.folder?.split('/').pop() || 'Library' : ph?.name || ''),
+    bar.append(el('strong',{}, grid ? S.folder?.split(/[\\/]/).pop() || 'Library' : ph?.name || ''),
       el('span',{class:'count'}, S.selected.size > 1 ? S.selected.size+' selected' : matches.length+' photo'+(matches.length===1?'':'s')),
       el('div',{class:'spacer'}));
     if (grid) bar.append(size);

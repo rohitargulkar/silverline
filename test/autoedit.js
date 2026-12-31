@@ -15,7 +15,7 @@ const ok = (c, m) => { console.log(`  ${c ? 'ok  ' : 'FAIL'} ${m}`); if (!c) fai
   fs.copyFileSync(path.join(ROOT, 'samples', 'DSC00087.ARW'), path.join(folder, 'A_DSC00087.ARW'));
   if (process.argv[2]) fs.copyFileSync(process.argv[2], path.join(folder, 'B_' + path.basename(process.argv[2])));
   fs.writeFileSync(path.join(PROFILE, 'state.json'), JSON.stringify({ folders: [folder], lastFolder: folder, export: {} }));
-  execFileSync('npm', ['run', '-s', 'build-native'], { cwd: ROOT });
+  execFileSync(process.execPath, [path.join(ROOT, 'native', 'build.js')], { cwd: ROOT });
   const app = spawn(require('electron'), [ROOT, '--remote-debugging-port=9339'], { env: { ...process.env, SILVERLINE_PROFILE: PROFILE }, stdio: 'ignore' });
   const c = await connect(9339);
   // Save the whole (cropped) photo as it looks now to a PNG.
