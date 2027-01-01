@@ -107,6 +107,16 @@ textarea { resize:vertical; width:100%; padding:10px; border-radius:10px }
 .keys b { font-weight:500; color:var(--text); text-align:right }
 .hist,.curve { width:100%; display:block; background:#19191b; border-radius:9px }
 .hist { height:82px; background:repeating-linear-gradient(to right,#ffffff0a 0 1px,transparent 1px 25%),#19191b }
+.hist-wrap { position:relative }
+.clip-tri { position:absolute; top:6px; width:16px; height:12px; padding:0; border:0; border-radius:0; background:#55555c; opacity:.8; cursor:pointer }
+.clip-tri.lo { left:6px; clip-path:polygon(0 0,100% 0,0 100%) }
+.clip-tri.hi { right:6px; clip-path:polygon(0 0,100% 0,100% 100%) }
+.clip-tri.lo.clipped { background:#4f7dff; opacity:1 }
+.clip-tri.hi.clipped { background:#ff5050; opacity:1 }
+.clip-tri:hover { opacity:1 }
+.clip-tri.on { background:#fff; opacity:1; transform:scale(1.35) }
+.clip-tri.lo.on { transform-origin:0 0 } .clip-tri.hi.on { transform-origin:100% 0 }
+.clip-tri.lo.on.clipped { background:#4f7dff } .clip-tri.hi.on.clipped { background:#ff5050 }
 .histinfo { display:flex; justify-content:space-between; font-size:11px; margin-top:8px; color:#bdbdc6; font-variant-numeric:tabular-nums }
 .curve { aspect-ratio:1; cursor:crosshair }
 .sl { display:grid; grid-template-columns:74px minmax(0,1fr) 48px; gap:7px; height:26px; align-items:center; font-size:12px }

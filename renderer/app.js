@@ -105,7 +105,7 @@ async function importFolder() {
 // results: one { folder, file } per imported folder or photo. Shows the last folder and
 // selects the photos that were picked in it.
 async function afterImport(results) {
-  results = [].concat(results).filter(Boolean);
+  results = [].concat(results).flat().filter(Boolean);
   if (!results.length) return;
   const folder = results[results.length - 1].folder;
   S.state = await sl.getState();
@@ -116,10 +116,10 @@ async function afterImport(results) {
     selectPhoto(idx[0], {});
     for (const i of idx.slice(1)) selectPhoto(i, { metaKey: true });
   }
-  const nFiles = results.filter((r) => r.file).length, nFolders = results.length - nFiles;
+  const n = results.length, copied = results.filter((r) => r.copied).length;
   const other = new Set(results.map((r) => r.folder)).size - 1;
-  toast([nFiles && `${nFiles} photo${nFiles > 1 ? 's' : ''}`, nFolders && `${nFolders} folder${nFolders > 1 ? 's' : ''}`].filter(Boolean).join(' and ') + ' imported' +
-    (other > 0 ? ` (${other} other folder${other > 1 ? 's' : ''} added on the left)` : ''), 3500);
+  toast(`${n} photo${n > 1 ? 's' : ''} imported` + (copied ? ` – copied to Pictures › Silverline, safe to unplug the card` : ' – already in Pictures › Silverline') +
+    (other > 0 ? ` (${other} other date folder${other > 1 ? 's' : ''} on the left)` : ''), 4500);
 }
 
 // Drag a folder or RAW/DNG files onto the window to import them.
@@ -129,7 +129,7 @@ document.addEventListener('drop', async (e) => {
   const files = [...(e.dataTransfer?.files || [])];
   const done = [];
   for (const f of files) {
-    try { done.push(await sl.addPath(sl.pathForFile(f))); } catch (err) { status(String(err.message || err).replace(/^.*Error: /, '')); }
+    try { done.push(...await sl.addPath(sl.pathForFile(f))); } catch (err) { status(String(err.message || err).replace(/^.*Error: /, '')); }
   }
   if (done.length) await afterImport(done);
 });
@@ -448,7 +448,7 @@ function draw() {
   const src = pipeline.src[kind];
   const sharpenScale = Math.max(1, (viewCrop().w * src.w) / r.w);
   const o = { kind, bg: [0.082, 0.082, 0.09], settings: d.settings, info: d.info, imgRect: r, cropOverride: S.tool === 'crop' ? viewCrop() : null,
-    showMask: S.tool === 'brush' || S.maskDirty, showLocal: S.maskShow && S.tool !== 'brush' ? S.selMask : null, sharpenScale, before: S.before && !S.split, split: S.split ? 0.5 : null };
+    showMask: S.tool === 'brush' || S.maskDirty, showLocal: S.maskShow && S.tool !== 'brush' ? S.selMask : null, sharpenScale, before: S.before && !S.split, split: S.split ? 0.5 : null, clip: S.clip || 0 };
   pipeline.render(o);
   drawOverlay(r);
   clearTimeout(histTimer);
@@ -727,7 +727,18 @@ function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigne
 }
 function syncControls() { sliders.forEach((f) => f()); drawCurve(); }
 
-let histCanvas, histInfo, curveCanvas;
+let histCanvas, histInfo, curveCanvas, clipBtns, lastClip = { hi: 0, lo: 0 };
+// Clipping warning: bit 1 = pure black (blue), bit 2 = pure white (red).
+function toggleClip(bits) { S.clip = (S.clip || 0) ^ bits; syncClipBtns(); requestRender(); }
+function syncClipBtns() {
+  if (!clipBtns) return;
+  const pct = (v) => v > 0 ? ` – ${v < 0.001 ? '<0.1' : (v * 100).toFixed(1)}% of the photo` : ' – none';
+  for (const [k, bit, name] of [['lo', 1, 'pure black'], ['hi', 2, 'pure white']]) {
+    clipBtns[k].classList.toggle('on', !!((S.clip || 0) & bit));
+    clipBtns[k].classList.toggle('clipped', lastClip[k] > 0);
+    clipBtns[k].title = `Show ${name} (J)${pct(lastClip[k])}`;
+  }
+}
 function renderLeft() {
   previewObserver.disconnect();
   const L = $('#left'); L.innerHTML = '';
@@ -858,7 +869,10 @@ function renderRight() {
   R.append(panel('Histogram', (b) => {
     histCanvas = el('canvas', { class: 'hist', width: 520, height: 180 });
     histInfo = el('div', { class: 'histinfo' });
-    b.append(histCanvas, histInfo);
+    clipBtns = { lo: el('button', { class: 'clip-tri lo', title: 'Show pure black (J)', onclick: () => toggleClip(1) }),
+                 hi: el('button', { class: 'clip-tri hi', title: 'Show pure white (J)', onclick: () => toggleClip(2) }) };
+    b.append(el('div', { class: 'hist-wrap' }, histCanvas, clipBtns.lo, clipBtns.hi), histInfo);
+    syncClipBtns();
   }, { id: 'hist' }));
   R.append(panel('Auto Edit', buildAutoPanel, { id: 'auto' }));
   R.append(panel('Adjustments', (b) => {
@@ -936,6 +950,7 @@ function drawHistogram() {
   const h = pipeline.histogram({ kind: 'preview', settings: S.dev.settings, info: S.dev.info });
   const c = histCanvas.getContext('2d'), W = histCanvas.width, H = histCanvas.height;
   c.clearRect(0, 0, W, H);
+  lastClip = { hi: h.clipHi, lo: h.clipLo }; syncClipBtns();
   let max = 1; for (const a of [h.r, h.g, h.b]) for (let i = 1; i < 63; i++) max = Math.max(max, a[i]);
   c.globalCompositeOperation = 'lighter';
   for (const [a, col] of [[h.r, 'rgba(220,60,60,.75)'], [h.g, 'rgba(60,200,80,.75)'], [h.b, 'rgba(70,110,240,.8)']]) {
@@ -1027,6 +1042,7 @@ function renderAiLayers() {
       el('span', { class: 'x', title: 'Remove layer', onclick: () => { layers.splice(i, 1); pipeline.invalidateComposite(); renderAiLayers(); requestRender(); commit('Remove AI layer'); } }, '✕')));
   });
 }
+sl.onImportProgress(({ done, total }) => status(done < total ? `Copying photos to Pictures › Silverline… ${done} of ${total}` : ''));
 sl.onAiProgress((m) => { if (aiStatusEl) aiStatusEl.textContent = m + ' You can keep editing.'; });
 function updateAiButtons() {
   if (!aiGenBtn) return;
@@ -1266,7 +1282,7 @@ function buildAutoPanel(b) {
     el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, review, 'Let Claude check its result (slower, better)')),
     el('div', { class: 'row' }, autoBtn),
     autoStatusEl,
-    look ? el('div', { class: 'ai-note' }, 'Last auto edit: ' + look) : null);
+    ...(look ? [el('div', { class: 'ai-note' }, 'Last auto edit: ' + look)] : []));
 }
 
 async function autoEditNow(style = '') {
@@ -1469,7 +1485,7 @@ async function exportPhoto(ph, ex, onProgress) {
 
 // ---------------- shortcuts ----------------
 const KEYS = [['G', 'Library grid'], ['E', 'Library loupe'], ['D', 'Develop'], ['← →', 'Previous / next photo'], ['0 – 5', 'Star rating'], ['P / X / U', 'Pick / reject / unflag'],
-  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or double-click', 'Zoom 100% / fit'], ['Hold Space', 'Pan the zoomed photo'], ['Double-click a slider', 'Reset it'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
+  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or double-click', 'Zoom 100% / fit'], ['Hold Space', 'Pan the zoomed photo'], ['J', 'Show pure black (blue) and pure white (red)'], ['Double-click a slider', 'Reset it'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
   ['[ ]', 'Brush size'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['⇧⌘C / ⇧⌘V', 'Copy / paste settings'], ['⇧⌘R', 'Reset all settings'], ['⇧⌘E', 'Export'], ['⇧⌘I', 'Import folder'],
   ['Tab', 'Hide side panels'], ['⇧Tab', 'Hide all panels'], ['Esc', 'Leave tool'], ['?', 'This list']];
 function showKeys() {
@@ -1506,6 +1522,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'u' || k === 'U') setFlag(0);
   else if (k === '\\' && S.dev) { S.before = !S.before; S.split = false; viewer.classList.remove('split'); renderToolbar(); requestRender(); }
   else if ((k === 'y' || k === 'Y') && S.dev) toggleSplit();
+  else if ((k === 'j' || k === 'J') && S.dev) toggleClip(S.clip === 3 ? 3 : 3 & ~(S.clip || 0));
   else if ((k === 'z' || k === 'Z') && S.dev) { const r = imgRect(); zoomTo(r.x + r.w / 2, r.y + r.h / 2); }
   else if ((k === 'r' || k === 'R') && S.dev) { if (S.module !== 'develop') setModule('develop'); setTool('crop'); }
   else if ((k === 'w' || k === 'W') && S.dev) { if (S.module !== 'develop') setModule('develop'); setTool('wb'); }

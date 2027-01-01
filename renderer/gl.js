@@ -38,7 +38,7 @@ uniform vec2 uTexel; uniform float uSrcLod; uniform float uTargetH; uniform vec2
 uniform vec2 uCropXY, uCropWH; uniform float uAngle, uAspect;
 uniform vec3 uWB; uniform float uExpo, uHi, uSh, uWh, uBl, uCon, uVib, uSat, uSharp, uVig, uClar, uClarLod;
 uniform vec3 uHsl[8];
-uniform int uMaskOn, uNeutral; uniform vec3 uBg;
+uniform int uMaskOn, uNeutral, uClip; uniform vec3 uBg;
 // Local masks (Masks panel): up to 8. uLA = exposure, highlights, shadows, contrast; uLB = temp, tint, saturation, invert.
 uniform sampler2D uLM0, uLM1, uLM2, uLM3, uLM4, uLM5, uLM6, uLM7;
 uniform vec4 uLA[8], uLB[8], uLC[8]; uniform int uLN, uLShow;
@@ -157,6 +157,12 @@ void main(){
     float d = length((cuv - 0.5) * vec2(ar, 1.0)) / length(vec2(ar, 1.0) * 0.5);
     float v = smoothstep(0.35, 1.05, d);
     y = uVig < 0.0 ? y * (1.0 + uVig * v * 0.85) : mix(y, vec3(1.0), uVig * v * 0.8);
+  }
+  // clipping warning (like Lightroom's J): pure white shows red, pure black shows blue
+  if (uClip > 0) {
+    float m = max(y.r, max(y.g, y.b)), n = min(y.r, min(y.g, y.b));
+    if ((uClip & 2) != 0 && n >= 0.998) y = vec3(1.0, 0.1, 0.1);
+    else if ((uClip & 1) != 0 && m <= 0.002) y = vec3(0.15, 0.4, 1.0);
   }
   if (uMaskOn == 1) { float m = texture(uMask, s).r; y = mix(y, vec3(1.0, 0.25, 0.3), m * 0.55); }
   if (uLShow >= 0) y = mix(y, vec3(1.0, 0.25, 0.3), mShow * 0.5);
@@ -336,6 +342,7 @@ export class Pipeline {
     if (this.maskTex) this.bindTex(2, this.maskTex, u.uMask);
     gl.uniform1i(u.uMaskOn, o.showMask && this.maskTex ? 1 : 0);
     gl.uniform1i(u.uNeutral, o.neutral ? 1 : 0);
+    gl.uniform1i(u.uClip, before || o.neutral ? 0 : (o.clip || 0));
     const sc = o.sharpenScale || 1;
     gl.uniform2f(u.uTexel, sc / s.w, sc / s.h);
     gl.uniform1f(u.uTargetH, o.target.h);
@@ -435,8 +442,13 @@ export class Pipeline {
     const W = 256, H = 170;
     const px = this.renderOffscreen({ ...o, before: false, showMask: false, showLocal: null }, W, H, 8);
     const hr = new Uint32Array(64), hg = new Uint32Array(64), hb = new Uint32Array(64);
-    for (let i = 0; i < px.length; i += 4) { hr[px[i] >> 2]++; hg[px[i + 1] >> 2]++; hb[px[i + 2] >> 2]++; }
-    return { r: hr, g: hg, b: hb };
+    let hi = 0, lo = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      hr[px[i] >> 2]++; hg[px[i + 1] >> 2]++; hb[px[i + 2] >> 2]++;
+      if (Math.min(px[i], px[i + 1], px[i + 2]) >= 255) hi++; else if (Math.max(px[i], px[i + 1], px[i + 2]) === 0) lo++;
+    }
+    const n = px.length / 4;
+    return { r: hr, g: hg, b: hb, clipHi: hi / n, clipLo: lo / n };
   }
 
   // Read a few preview pixels (linear) for the white-balance dropper.

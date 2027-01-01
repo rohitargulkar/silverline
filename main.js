@@ -382,39 +382,89 @@ app.whenReady().then(async () => {
   const h = (name, fn) => ipcMain.handle(name, (e, ...a) => fn(BrowserWindow.fromWebContents(e.sender), ...a));
   h('state:get', () => loadState());
   h('state:set', async (w, patch) => { const s = await loadState(); Object.assign(s, patch); await saveState(s); return s; });
-  // Import a folder, or one or more RAW files (their folder is added and the file is shown).
-  async function addImport(p) {
-    const st = await fsp.stat(p);
-    let folder = p, file = null;
-    if (!st.isDirectory()) {
-      if (!RAW_EXT.includes(path.extname(p).toLowerCase())) throw new Error('Not a RAW file: ' + path.basename(p));
-      folder = path.dirname(p); file = p;
+  // Import = copy into ~/Pictures/Silverline/<date taken>/ (like Lightroom's "Copy"), so the
+  // camera or card can be unplugged afterwards. Edits already made on the card come along.
+  const libRoot = () => process.env.SILVERLINE_LIBRARY || path.join(app.getPath('pictures'), 'Silverline');
+  const inLib = (p) => normPath(p).startsWith(normPath(libRoot()) + path.sep);
+  async function rawFilesIn(dir, depth = 0) {
+    const out = [];
+    for (const d of await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      if (d.name.startsWith('.')) continue;
+      const p = path.join(dir, d.name);
+      if (d.isDirectory() && depth < 4) out.push(...await rawFilesIn(p, depth + 1));
+      else if (d.isFile() && RAW_EXT.includes(path.extname(d.name).toLowerCase())) out.push(p);
     }
+    return out.sort();
+  }
+  const day = (t) => { const d = new Date(t); const z = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`; };
+  async function copyIn(src) {
+    if (inLib(src)) return { file: src, copied: false };
+    const st = await fsp.stat(src);
+    const dir = path.join(libRoot(), day(st.mtimeMs));
+    await fsp.mkdir(dir, { recursive: true });
+    const ext = path.extname(src), base = path.basename(src, ext);
+    let dest = path.join(dir, base + ext);
+    for (let i = 1; ; i++) {
+      const have = await fsp.stat(dest).catch(() => null);
+      if (!have) break;
+      if (have.size === st.size) return { file: dest, copied: false };   // already imported
+      dest = path.join(dir, `${base}-${i}${ext}`);
+    }
+    const tmp = dest + '.part';
+    await fsp.copyFile(src, tmp);
+    await fsp.utimes(tmp, st.atime, st.mtime);
+    await fsp.rename(tmp, dest);
+    // Bring along edits made before the copy: layer images, then the sidecar with its paths moved.
+    const oldLayers = layerDir(src), newLayers = layerDir(dest);
+    if (await fsp.stat(oldLayers).catch(() => null)) await fsp.cp(oldLayers, newLayers, { recursive: true });
+    const side = await fsp.readFile(sidecarPath(src), 'utf8').catch(() => null);
+    if (side) {
+      const moved = side.split(JSON.stringify(oldLayers).slice(1, -1)).join(JSON.stringify(newLayers).slice(1, -1));
+      await writeJSON(sidecarPath(dest), JSON.parse(moved));
+    }
+    return { file: dest, copied: true };
+  }
+  // p: a folder (all RAW photos in it and its subfolders) or one RAW file.
+  async function addImport(p, w) {
+    const st = await fsp.stat(p);
+    let files;
+    if (st.isDirectory()) { files = await rawFilesIn(p); if (!files.length) throw new Error('No RAW photos in ' + path.basename(p)); }
+    else { if (!RAW_EXT.includes(path.extname(p).toLowerCase())) throw new Error('Not a RAW file: ' + path.basename(p)); files = [p]; }
     const s = await loadState();
-    // s.only[folder] = the photos picked one by one from it. A folder imported whole has no list.
     s.only = s.only || {};
-    const had = s.folders.includes(folder);
-    if (file) {
-      if (!had) s.only[folder] = [];
-      if (s.only[folder] && !s.only[folder].includes(path.basename(file))) s.only[folder].push(path.basename(file));
-    } else delete s.only[folder];
-    if (!had) s.folders.push(folder);
-    s.lastFolder = folder;
-    await saveState(s); allowedRoots.add(path.resolve(folder));
-    return { folder, file };
+    const out = [];
+    for (let i = 0; i < files.length; i++) {
+      if (w && !w.isDestroyed() && files.length > 1) w.webContents.send('import:progress', { done: i, total: files.length });
+      const r = await copyIn(files[i]);
+      const folder = path.dirname(r.file);
+      if (!s.folders.includes(folder)) s.folders.push(folder);
+      if (inLib(folder)) delete s.only[folder];
+      else { s.only[folder] = s.only[folder] || []; if (!s.only[folder].includes(path.basename(r.file))) s.only[folder].push(path.basename(r.file)); }
+      // The photo now lives in the Silverline folder: drop the card copy from the library.
+      const from = path.dirname(files[i]);
+      if (r.file !== files[i] && s.folders.includes(from)) {
+        if (Array.isArray(s.only[from])) s.only[from] = s.only[from].filter((n) => n !== path.basename(files[i]));
+        if (!Array.isArray(s.only[from]) || !s.only[from].length) { s.folders = s.folders.filter((f) => f !== from); delete s.only[from]; allowedRoots.delete(path.resolve(from)); }
+      }
+      s.lastFolder = folder; allowedRoots.add(path.resolve(folder));
+      out.push({ folder, file: r.file, copied: r.copied });
+    }
+    if (w && !w.isDestroyed()) w.webContents.send('import:progress', { done: files.length, total: files.length });
+    await saveState(s);
+    return out;
   }
   h('folder:pick', async (w) => {
     const r = await dialog.showOpenDialog(w, {
-      properties: ['openDirectory', 'openFile', 'multiSelections'], title: 'Import folders or RAW / DNG photos (⌘-click or ⇧-click to pick several)',
+      properties: ['openDirectory', 'openFile', 'multiSelections'], title: 'Import folders or RAW / DNG photos (they are copied to Pictures › Silverline)',
       filters: [{ name: 'RAW photos', extensions: RAW_EXT.map((e) => e.slice(1)).flatMap((e) => [e, e.toUpperCase()]) }],
     });
     if (r.canceled || !r.filePaths[0]) return null;
     const done = [];
-    for (const p of r.filePaths) { try { done.push(await addImport(p)); } catch { /* not a RAW file: skip */ } }
+    for (const p of r.filePaths) { try { done.push(...await addImport(p, w)); } catch { /* not a RAW file: skip */ } }
     if (!done.length) throw new Error('None of those are RAW photos.');
     return done;
   });
-  h('folder:add', (w, p) => addImport(String(p)));
+  h('folder:add', (w, p) => addImport(String(p), w));
   h('folder:remove', async (w, f) => { const s = await loadState(); s.folders = s.folders.filter((x) => x !== f); if (s.only) delete s.only[f]; if (s.lastFolder === f) s.lastFolder = s.folders[0] || null; await saveState(s); allowedRoots.delete(path.resolve(f)); return s; });
   h('folder:list', async (w, f) => { if (!allowedRoots.has(path.resolve(f))) throw new Error('folder not imported'); const s = await loadState(); return listFolder(f, s.only?.[f]); });
   h('photo:thumb', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return thumbnail(file); });

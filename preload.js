@@ -32,5 +32,6 @@ contextBridge.exposeInMainWorld('sl', {
   aiEdit: call('ai:edit'),
   aiCancel: call('ai:cancel'),
   onAiProgress: (fn) => ipcRenderer.on('ai:progress', (_e, msg) => fn(msg)),
+  onImportProgress: (fn) => ipcRenderer.on('import:progress', (_e, msg) => fn(msg)),
   fileURL: (p) => 'sl://app/__file?p=' + encodeURIComponent(p),
 });

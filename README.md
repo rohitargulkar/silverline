@@ -2,7 +2,7 @@
 
 A personal RAW photo editor for the Mac. It has a Library module (rate, flag, filter), a Develop module (sliders, curve, HSL, crop), export, and an **AI object edit** that changes only the part you brush.
 
-Built for Sony a6400 `.ARW`, and opens `.DNG` too (tested with an iPhone ProRAW DNG). Other RAW formats that macOS can read (CR3, NEF, …) should also open; those are untested. Import a folder, pick single RAW/DNG files, or drag files or folders onto the window.
+Built for Sony a6400 `.ARW`, and opens `.DNG` too (tested with an iPhone ProRAW DNG). Other RAW formats that macOS can read (CR3, NEF, …) should also open; those are untested. Import a folder, pick single RAW/DNG files, or drag files or folders onto the window. Imported photos are **copied** to `~/Pictures/Silverline/<date taken>/` (edits already made on the card come along), so you can unplug the camera afterwards. Importing the same photo again doesn't copy it twice.
 
 ![Develop module](docs/develop.png)
 
@@ -42,7 +42,7 @@ npm start
 
 ### Then
 
-Click **Import Folder…** and pick a folder of RAW files.
+Click **Import** and pick a folder (the camera's card works) or RAW files. They're copied to Pictures › Silverline.
 
 **AI features:** AI Object Edit uses the Codex app, signed in with ChatGPT. Masks and Auto Edit use Claude Code, signed in with your Claude account (`claude`, then `/login`). Neither uses an API key.
 ## What's in this version
