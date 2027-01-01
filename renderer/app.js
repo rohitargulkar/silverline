@@ -421,22 +421,41 @@ function fullDims() {
   const k = long / Math.max(ps.w, ps.h);
   return { w: Math.round(ps.w * k), h: Math.round(ps.h * k) };
 }
+// Zoom: S.zoom is 'fit', '1:1' or 'custom' (pinch), with S.zoomScale = canvas px per full-size px.
+function fitScale() {
+  const W = glCanvas.width, H = glCanvas.height, dpr = window.devicePixelRatio || 1;
+  const cr = viewCrop(), f = fullDims(), m = 24 * dpr;
+  return Math.min((W - 2 * m) / (cr.w * f.w), (H - 2 * m) / (cr.h * f.h));
+}
+function zoomScale() {
+  if (S.tool === 'crop' || S.zoom === 'fit') return fitScale();
+  return S.zoom === '1:1' ? 1 : S.zoomScale;
+}
 // Where the (cropped) image sits on the canvas, in canvas pixels.
 function imgRect() {
-  const W = glCanvas.width, H = glCanvas.height, dpr = window.devicePixelRatio || 1;
-  const ps = S.dev.previewSize, cr = viewCrop();
-  const cw = cr.w * ps.w, ch = cr.h * ps.h;
-  if (S.zoom === '1:1' && S.tool !== 'crop') {
-    const f = fullDims(), w = cr.w * f.w, h = cr.h * f.h;
-    // Keep the photo covering the view: you can't pan past its edges.
-    const lim = (view, size) => Math.max(0, (size - view) / 2);
-    S.pan.x = Math.max(-lim(W, w), Math.min(lim(W, w), S.pan.x));
-    S.pan.y = Math.max(-lim(H, h), Math.min(lim(H, h), S.pan.y));
-    return { x: (W - w) / 2 + S.pan.x, y: (H - h) / 2 + S.pan.y, w, h };
+  const W = glCanvas.width, H = glCanvas.height;
+  const cr = viewCrop(), f = fullDims(), k = zoomScale();
+  const w = cr.w * f.w * k, h = cr.h * f.h * k;
+  if (S.tool === 'crop') return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  // Bigger than the view: it keeps covering it. Smaller: it can move until it touches an edge.
+  const lim = (view, size) => Math.abs(size - view) / 2;
+  S.pan.x = Math.max(-lim(W, w), Math.min(lim(W, w), S.pan.x));
+  S.pan.y = Math.max(-lim(H, h), Math.min(lim(H, h), S.pan.y));
+  return { x: (W - w) / 2 + S.pan.x, y: (H - h) / 2 + S.pan.y, w, h };
+}
+// Zoom to scale k (or 'fit' / '1:1') keeping the canvas point x,y on the same spot of the photo.
+function setZoom(mode, k, x, y) {
+  const r = imgRect(), u = (x - r.x) / r.w, v = (y - r.y) / r.h;
+  S.zoom = mode; if (mode === 'custom') S.zoomScale = k;
+  if (mode === 'fit') S.pan = { x: 0, y: 0 };
+  else {
+    const W = glCanvas.width, H = glCanvas.height, cr = viewCrop(), f = fullDims(), s = zoomScale();
+    const w = cr.w * f.w * s, h = cr.h * f.h * s;
+    S.pan = { x: x - u * w - (W - w) / 2, y: y - v * h - (H - h) / 2 };
   }
-  const m = 24 * dpr, k = Math.min((W - 2 * m) / cw, (H - 2 * m) / ch);
-  const w = cw * k, h = ch * k;
-  return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  viewer.classList.toggle('zoomed', S.zoom !== 'fit');
+  if (zoomScale() > (S.dev.previewSize.w / fullDims().w) * 1.05) ensureFull().then(requestRender).catch(() => {});
+  requestRender(); renderToolbar();
 }
 
 function draw() {
@@ -444,7 +463,7 @@ function draw() {
   if (!S.dev || !pipeline.src.preview) { octx.clearRect(0, 0, overlay.width, overlay.height); return; }
   if (S.module === 'library' && S.libView === 'grid') return;
   const d = S.dev, r = imgRect();
-  const kind = S.zoom === '1:1' && pipeline.src.full && S.tool !== 'crop' ? 'full' : 'preview';
+  const kind = pipeline.src.full && S.tool !== 'crop' && zoomScale() > (d.previewSize.w / fullDims().w) * 1.05 ? 'full' : 'preview';
   const src = pipeline.src[kind];
   const sharpenScale = Math.max(1, (viewCrop().w * src.w) / r.w);
   const o = { kind, bg: [0.082, 0.082, 0.09], settings: d.settings, info: d.info, imgRect: r, cropOverride: S.tool === 'crop' ? viewCrop() : null,
@@ -537,7 +556,7 @@ overlay.addEventListener('pointerdown', (e) => {
   overlay.setPointerCapture(e.pointerId);
   const dpr = window.devicePixelRatio || 1, x = e.offsetX * dpr, y = e.offsetY * dpr;
   // Hold Space: the hand tool, whatever tool is active (like Lightroom).
-  if (spaceDown) { if (S.zoom === '1:1') drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false }; return; }
+  if (spaceDown) { if (S.tool !== 'crop') drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false }; return; }
   if (S.tool === 'crop') {
     const r = imgRect(), c = S.dev.settings.crop;
     const X = r.x + c.x * r.w, Y = r.y + c.y * r.h, Wd = c.w * r.w, Hd = c.h * r.h, tol = 14 * dpr;
@@ -550,7 +569,7 @@ overlay.addEventListener('pointerdown', (e) => {
     pickWhiteBalance(canvasToS(x, y));
   } else if (S.tool === 'brush') {
     drag = { kind: 'brush', last: null }; S.brush.erase = e.altKey; paintAt(x, y);
-  } else if (S.zoom === '1:1') {
+  } else if (S.zoom !== 'fit') {
     drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false };
   }
 });
@@ -602,16 +621,21 @@ window.addEventListener('keyup', (e) => { if (e.key === ' ') setSpace(false); })
 window.addEventListener('blur', () => setSpace(false));
 
 function zoomTo(x, y) {
-  if (S.zoom === 'fit') {
-    const before = imgRect(), u = (x - before.x) / before.w, v = (y - before.y) / before.h;
-    S.zoom = '1:1'; S.pan = { x: 0, y: 0 };
-    const after = imgRect();
-    S.pan = { x: x - (after.x + u * after.w), y: y - (after.y + v * after.h) };
-    viewer.classList.add('zoomed');
-    ensureFull().then(requestRender).catch(() => {});
-  } else { S.zoom = 'fit'; S.pan = { x: 0, y: 0 }; viewer.classList.remove('zoomed'); }
-  requestRender(); renderToolbar();
+  if (S.zoom === 'fit') setZoom('1:1', 1, x, y); else setZoom('fit', 0, x, y);
 }
+// Trackpad: pinch zooms around the fingers, two-finger scroll pans.
+overlay.addEventListener('wheel', (e) => {
+  if (!S.dev || !S.dev.previewSize || S.tool === 'crop' || (S.module === 'library' && S.libView === 'grid')) return;
+  e.preventDefault();
+  const dpr = window.devicePixelRatio || 1, x = e.offsetX * dpr, y = e.offsetY * dpr;
+  if (e.ctrlKey) {
+    const fit = fitScale(), k = Math.min(4, Math.max(fit, zoomScale() * Math.exp(-e.deltaY * 0.01)));
+    if (k <= fit * 1.001) { if (S.zoom !== 'fit') setZoom('fit', 0, x, y); }
+    else setZoom('custom', k, x, y);
+  } else {
+    S.pan = { x: S.pan.x - e.deltaX * dpr, y: S.pan.y - e.deltaY * dpr }; requestRender();
+  }
+}, { passive: false });
 
 // ---------------- AI mask brush ----------------
 const maskCanvas = document.createElement('canvas');
@@ -1375,7 +1399,7 @@ function renderToolbar() {
         action('loupe','Toggle 100% zoom (Z)',()=>{
           if (!S.dev?.previewSize) return;
           const r=imgRect(); zoomTo(r.x+r.w/2,r.y+r.h/2);
-        }, S.zoom==='1:1'?'100%':'Fit', S.zoom==='1:1'?'on':'')));
+        }, S.zoom==='fit'?'Fit':Math.round(zoomScale()*100)+'%', S.zoom!=='fit'?'on':'')));
     updateUndo();
   }
   const idx = matches.findIndex(x=>x.i===S.cur);
@@ -1485,7 +1509,7 @@ async function exportPhoto(ph, ex, onProgress) {
 
 // ---------------- shortcuts ----------------
 const KEYS = [['G', 'Library grid'], ['E', 'Library loupe'], ['D', 'Develop'], ['← →', 'Previous / next photo'], ['0 – 5', 'Star rating'], ['P / X / U', 'Pick / reject / unflag'],
-  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or double-click', 'Zoom 100% / fit'], ['Hold Space', 'Pan the zoomed photo'], ['J', 'Show pure black (blue) and pure white (red)'], ['Double-click a slider', 'Reset it'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
+  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or double-click', 'Zoom 100% / fit'], ['Pinch', 'Zoom in / out'], ['Hold Space and drag', 'Move the photo'], ['J', 'Show pure black (blue) and pure white (red)'], ['Double-click a slider', 'Reset it'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
   ['[ ]', 'Brush size'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['⇧⌘C / ⇧⌘V', 'Copy / paste settings'], ['⇧⌘R', 'Reset all settings'], ['⇧⌘E', 'Export'], ['⇧⌘I', 'Import folder'],
   ['Tab', 'Hide side panels'], ['⇧Tab', 'Hide all panels'], ['Esc', 'Leave tool'], ['?', 'This list']];
 function showKeys() {
@@ -1531,7 +1555,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === '[') { S.brush.size = Math.max(5, S.brush.size * 0.85); requestRender(); }
   else if (k === ']') { S.brush.size = Math.min(400, S.brush.size * 1.18); requestRender(); }
   else if (k === 'Enter' && S.tool === 'crop') setTool(null);
-  else if (k === 'Escape') { if (S.tool) setTool(null); else if (S.zoom === '1:1') { S.zoom = 'fit'; viewer.classList.remove('zoomed'); requestRender(); renderToolbar(); } }
+  else if (k === 'Escape') { if (S.tool) setTool(null); else if (S.zoom !== 'fit') { S.zoom = 'fit'; S.pan = { x: 0, y: 0 }; viewer.classList.remove('zoomed'); requestRender(); renderToolbar(); } }
   else if (k === '?') showKeys();
 });
 
