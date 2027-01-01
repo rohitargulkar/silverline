@@ -34,7 +34,7 @@ void main(){
 
 const DEVELOP = COMMON + `
 uniform sampler2D uSrc, uCurve, uMask;
-uniform vec2 uTexel; uniform float uTargetH; uniform vec2 uImgOrigin, uImgSize;
+uniform vec2 uTexel; uniform float uSrcLod; uniform float uTargetH; uniform vec2 uImgOrigin, uImgSize;
 uniform vec2 uCropXY, uCropWH; uniform float uAngle, uAspect;
 uniform vec3 uWB; uniform float uExpo, uHi, uSh, uWh, uBl, uCon, uVib, uSat, uSharp, uVig, uClar, uClarLod;
 uniform vec3 uHsl[8];
@@ -66,21 +66,26 @@ const float CENT[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.
 void main(){
   vec2 px = vec2(gl_FragCoord.x, uTargetH - gl_FragCoord.y);
   vec2 cuv = (px - uImgOrigin) / uImgSize;
-  if (any(lessThan(cuv, vec2(0.0))) || any(greaterThan(cuv, vec2(1.0)))) { o = vec4(uBg, 1.0); return; }
+  if (any(lessThan(cuv, vec2(-1e-4))) || any(greaterThan(cuv, vec2(1.0001)))) { o = vec4(uBg, 1.0); return; }
+  cuv = clamp(cuv, vec2(0.0), vec2(1.0));
   // crop + straighten: output -> source position
   vec2 p = uCropXY + cuv * uCropWH;
   vec2 q = (p - 0.5) * vec2(uAspect, 1.0);
   float cs = cos(uAngle), sn = sin(uAngle);
   q = vec2(cs * q.x + sn * q.y, -sn * q.x + cs * q.y);
   vec2 s = q / vec2(uAspect, 1.0) + 0.5;
-  if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) { o = vec4(0.06, 0.06, 0.06, 1.0); return; }
+  // Outside the photo only if clearly outside: rounding on the edge rows must not paint grey dashes.
+  if (any(lessThan(s, vec2(-1e-3))) || any(greaterThan(s, vec2(1.001)))) { o = vec4(0.06, 0.06, 0.06, 1.0); return; }
+  s = clamp(s, vec2(0.0), vec2(1.0));
 
-  vec3 c = texture(uSrc, s).rgb;
+  // Fixed mip level: the early returns above break the GPU's own level guess on the photo's
+  // edge rows, which made the border read a tiny blurred copy of the whole photo (a bright line).
+  vec3 c = textureLod(uSrc, s, uSrcLod).rgb;
   if (uNeutral == 1) { o = vec4(clamp(oetf(c), 0.0, 1.0), 1.0); return; }   // what the AI sees
 
   if (uSharp > 0.0) {
-    vec3 n = (texture(uSrc, s + vec2(uTexel.x, 0.0)).rgb + texture(uSrc, s - vec2(uTexel.x, 0.0)).rgb +
-              texture(uSrc, s + vec2(0.0, uTexel.y)).rgb + texture(uSrc, s - vec2(0.0, uTexel.y)).rgb) * 0.25;
+    vec3 n = (textureLod(uSrc, s + vec2(uTexel.x, 0.0), uSrcLod).rgb + textureLod(uSrc, s - vec2(uTexel.x, 0.0), uSrcLod).rgb +
+              textureLod(uSrc, s + vec2(0.0, uTexel.y), uSrcLod).rgb + textureLod(uSrc, s - vec2(0.0, uTexel.y), uSrcLod).rgb) * 0.25;
     c = max(c + uSharp * (c - n), 0.0);
   }
 
@@ -338,6 +343,7 @@ export class Pipeline {
     gl.uniform2f(u.uImgSize, o.imgRect.w, o.imgRect.h);
     const cr = o.cropOverride || st.crop;
     gl.uniform2f(u.uCropXY, cr.x, cr.y); gl.uniform2f(u.uCropWH, cr.w, cr.h);
+    gl.uniform1f(u.uSrcLod, Math.max(0, Math.log2(Math.max((cr.w * s.w) / o.imgRect.w, (cr.h * s.h) / o.imgRect.h))));
     gl.uniform1f(u.uAngle, (cr.angle || 0) * Math.PI / 180);
     gl.uniform1f(u.uAspect, s.w / s.h);
     const z = before;

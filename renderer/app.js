@@ -98,17 +98,28 @@ async function openFolder(folder) {
 }
 
 async function importFolder() {
-  const r = await sl.pickFolder();
-  if (r) await afterImport(r);
+  try { const r = await sl.pickFolder(); if (r) await afterImport(r); }
+  catch (e) { toast(String(e.message || e).replace(/^.*Error: /, ''), 4000); }
 }
 
-async function afterImport({ folder, file }) {
+// results: one { folder, file } per imported folder or photo. Shows the last folder and
+// selects the photos that were picked in it.
+async function afterImport(results) {
+  results = [].concat(results).filter(Boolean);
+  if (!results.length) return;
+  const folder = results[results.length - 1].folder;
   S.state = await sl.getState();
   await openFolder(folder);
-  if (file) {
-    const i = S.photos.findIndex((ph) => ph.file === file);
-    if (i >= 0) { S.selected.clear(); selectPhoto(i, {}); }
+  const idx = results.filter((r) => r.file && r.folder === folder).map((r) => S.photos.findIndex((ph) => ph.file === r.file)).filter((i) => i >= 0);
+  if (idx.length) {
+    S.selected.clear();
+    selectPhoto(idx[0], {});
+    for (const i of idx.slice(1)) selectPhoto(i, { metaKey: true });
   }
+  const nFiles = results.filter((r) => r.file).length, nFolders = results.length - nFiles;
+  const other = new Set(results.map((r) => r.folder)).size - 1;
+  toast([nFiles && `${nFiles} photo${nFiles > 1 ? 's' : ''}`, nFolders && `${nFolders} folder${nFolders > 1 ? 's' : ''}`].filter(Boolean).join(' and ') + ' imported' +
+    (other > 0 ? ` (${other} other folder${other > 1 ? 's' : ''} added on the left)` : ''), 3500);
 }
 
 // Drag a folder or RAW/DNG files onto the window to import them.
@@ -116,11 +127,11 @@ document.addEventListener('dragover', (e) => { e.preventDefault(); });
 document.addEventListener('drop', async (e) => {
   e.preventDefault();
   const files = [...(e.dataTransfer?.files || [])];
-  let last = null;
+  const done = [];
   for (const f of files) {
-    try { last = await sl.addPath(sl.pathForFile(f)); } catch (err) { status(String(err.message || err).replace(/^.*Error: /, '')); }
+    try { done.push(await sl.addPath(sl.pathForFile(f))); } catch (err) { status(String(err.message || err).replace(/^.*Error: /, '')); }
   }
-  if (last) await afterImport(last);
+  if (done.length) await afterImport(done);
 });
 
 function visible() {
@@ -417,6 +428,10 @@ function imgRect() {
   const cw = cr.w * ps.w, ch = cr.h * ps.h;
   if (S.zoom === '1:1' && S.tool !== 'crop') {
     const f = fullDims(), w = cr.w * f.w, h = cr.h * f.h;
+    // Keep the photo covering the view: you can't pan past its edges.
+    const lim = (view, size) => Math.max(0, (size - view) / 2);
+    S.pan.x = Math.max(-lim(W, w), Math.min(lim(W, w), S.pan.x));
+    S.pan.y = Math.max(-lim(H, h), Math.min(lim(H, h), S.pan.y));
     return { x: (W - w) / 2 + S.pan.x, y: (H - h) / 2 + S.pan.y, w, h };
   }
   const m = 24 * dpr, k = Math.min((W - 2 * m) / cw, (H - 2 * m) / ch);
@@ -521,6 +536,8 @@ overlay.addEventListener('pointerdown', (e) => {
   if (!S.dev) return;
   overlay.setPointerCapture(e.pointerId);
   const dpr = window.devicePixelRatio || 1, x = e.offsetX * dpr, y = e.offsetY * dpr;
+  // Hold Space: the hand tool, whatever tool is active (like Lightroom).
+  if (spaceDown) { if (S.zoom === '1:1') drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false }; return; }
   if (S.tool === 'crop') {
     const r = imgRect(), c = S.dev.settings.crop;
     const X = r.x + c.x * r.w, Y = r.y + c.y * r.h, Wd = c.w * r.w, Hd = c.h * r.h, tol = 14 * dpr;
@@ -535,8 +552,6 @@ overlay.addEventListener('pointerdown', (e) => {
     drag = { kind: 'brush', last: null }; S.brush.erase = e.altKey; paintAt(x, y);
   } else if (S.zoom === '1:1') {
     drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false };
-  } else if (S.module === 'develop' || S.libView === 'loupe') {
-    zoomTo(x, y);
   }
 });
 overlay.addEventListener('pointermove', (e) => {
@@ -573,7 +588,18 @@ overlay.addEventListener('pointerup', () => {
   drag = null;
 });
 overlay.addEventListener('pointerleave', () => { pointer = null; if (S.tool === 'brush') requestRender(); });
-overlay.addEventListener('dblclick', () => { if (S.tool === 'crop') setTool(null); });
+// Double-click: finish a crop, otherwise switch between fit and the last zoom (100%) at that spot.
+overlay.addEventListener('dblclick', (e) => {
+  if (!S.dev) return;
+  if (S.tool === 'crop') { setTool(null); return; }
+  if (S.tool || spaceDown) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (S.module === 'develop' || S.libView === 'loupe') zoomTo(e.offsetX * dpr, e.offsetY * dpr);
+});
+let spaceDown = false;
+const setSpace = (on) => { spaceDown = on; viewer.classList.toggle('hand', on); };
+window.addEventListener('keyup', (e) => { if (e.key === ' ') setSpace(false); });
+window.addEventListener('blur', () => setSpace(false));
 
 function zoomTo(x, y) {
   if (S.zoom === 'fit') {
@@ -693,7 +719,9 @@ function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigne
   range.addEventListener('input', () => S.dev && set(scale ? scale.fromPos(+range.value) : range.value));
   range.addEventListener('change', () => S.dev && done());
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const v = parseFloat(num.value); if (!isNaN(v)) { set(v); done(); } num.blur(); } if (e.key === 'Escape') { show(); num.blur(); } });
-  lab.addEventListener('dblclick', () => { if (!S.dev) return; set(getPath(S.dev.base, k) ?? 0); done(); });
+  const reset = () => { if (!S.dev) return; set(getPath(S.dev.base, k) ?? 0); done(); };
+  lab.addEventListener('dblclick', reset);
+  range.addEventListener('dblclick', reset);
   sliders.push(show); parent.append(row); show();
   return row;
 }
@@ -1441,7 +1469,7 @@ async function exportPhoto(ph, ex, onProgress) {
 
 // ---------------- shortcuts ----------------
 const KEYS = [['G', 'Library grid'], ['E', 'Library loupe'], ['D', 'Develop'], ['← →', 'Previous / next photo'], ['0 – 5', 'Star rating'], ['P / X / U', 'Pick / reject / unflag'],
-  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or click', 'Zoom 100% / fit'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
+  ['\\', 'Before / after'], ['Y', 'Before | after side by side'], ['Z or double-click', 'Zoom 100% / fit'], ['Hold Space', 'Pan the zoomed photo'], ['Double-click a slider', 'Reset it'], ['R', 'Crop & straighten'], ['W', 'White balance picker'], ['B', 'AI object brush'], ['O', 'Show / hide the selected mask'],
   ['[ ]', 'Brush size'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['⇧⌘C / ⇧⌘V', 'Copy / paste settings'], ['⇧⌘R', 'Reset all settings'], ['⇧⌘E', 'Export'], ['⇧⌘I', 'Import folder'],
   ['Tab', 'Hide side panels'], ['⇧Tab', 'Hide all panels'], ['Esc', 'Leave tool'], ['?', 'This list']];
 function showKeys() {
@@ -1465,6 +1493,7 @@ window.addEventListener('keydown', (e) => {
   if (typing || cmd) return;
   if (e.target.matches('input[type=range]') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
   const k = e.key;
+  if (k === ' ') { e.preventDefault(); if (!e.repeat) setSpace(true); return; }
   if (k === 'Tab') { e.preventDefault(); if (e.shiftKey) { const hidden = app.classList.toggle('hide-sides'); app.classList.toggle('hide-film', hidden); } else app.classList.toggle('hide-sides'); setTimeout(resize, 30); return; }
   if (k === 'g' || k === 'G') setLibView('grid');
   else if (k === 'e' || k === 'E') setLibView('loupe');

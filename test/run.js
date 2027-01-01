@@ -168,7 +168,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   } finally {
     c.close(); app.kill();
   }
-  console.log(`\nScreenshots and exports: ${OUT}`);
+  // The copied photos, exports and screenshots are deleted afterwards; pass --keep to look at them.
+  const KEEP = process.argv.includes('--keep');
+  await new Promise((r) => setTimeout(r, 500));
+  if (!KEEP) fs.rmSync(OUT, { recursive: true, force: true });
+  console.log(KEEP ? `\nScreenshots and exports: ${OUT}` : '\nTest photos and outputs deleted (use --keep to look at them).');
   console.log(failures ? `${failures} check(s) failed` : 'All checks passed');
   process.exit(failures ? 1 : 0);
 })();

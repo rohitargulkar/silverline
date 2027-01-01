@@ -118,7 +118,11 @@ const ok = (c, m) => { console.log(`  ${c ? 'ok  ' : 'FAIL'} ${m}`); if (!c) fai
     ok(!errs.length, 'no errors in the window console' + (errs.length ? ': ' + JSON.stringify(errs).slice(0, 300) : ''));
   } catch (e) { ok(false, 'crashed: ' + e.message); }
   finally { app.kill(); }
-  console.log(`\nScreenshots: ${SHOTS}`);
+  // The copied photos, exports and screenshots are deleted afterwards; pass --keep to look at them.
+  const KEEP = process.argv.includes('--keep');
+  await new Promise((r) => setTimeout(r, 500));
+  if (!KEEP) fs.rmSync(OUT, { recursive: true, force: true });
+  console.log(KEEP ? `\nScreenshots: ${SHOTS}` : '\nTest photos and outputs deleted (use --keep to look at them).');
   console.log(failed ? `${failed} check(s) FAILED` : 'All checks passed');
   process.exit(failed ? 1 : 0);
 })();

@@ -67,8 +67,9 @@ async function loadState() {
 async function saveState(s) { const { exportDefaultDir, ...rest } = s; await writeJSON(statePath(), rest); }
 
 // ---------- library ----------
-async function listFolder(folder) {
-  const names = await fsp.readdir(folder);
+async function listFolder(folder, only) {
+  let names = await fsp.readdir(folder);
+  if (Array.isArray(only)) names = names.filter((n) => only.includes(n));
   const files = names
     .filter((n) => !n.startsWith('.'))
     .filter((n) => RAW_EXT.includes(path.extname(n).toLowerCase()))
@@ -390,22 +391,32 @@ app.whenReady().then(async () => {
       folder = path.dirname(p); file = p;
     }
     const s = await loadState();
-    if (!s.folders.includes(folder)) s.folders.push(folder);
+    // s.only[folder] = the photos picked one by one from it. A folder imported whole has no list.
+    s.only = s.only || {};
+    const had = s.folders.includes(folder);
+    if (file) {
+      if (!had) s.only[folder] = [];
+      if (s.only[folder] && !s.only[folder].includes(path.basename(file))) s.only[folder].push(path.basename(file));
+    } else delete s.only[folder];
+    if (!had) s.folders.push(folder);
     s.lastFolder = folder;
     await saveState(s); allowedRoots.add(path.resolve(folder));
     return { folder, file };
   }
   h('folder:pick', async (w) => {
     const r = await dialog.showOpenDialog(w, {
-      properties: ['openDirectory', 'openFile'], title: 'Import a folder or a RAW / DNG photo',
+      properties: ['openDirectory', 'openFile', 'multiSelections'], title: 'Import folders or RAW / DNG photos (⌘-click or ⇧-click to pick several)',
       filters: [{ name: 'RAW photos', extensions: RAW_EXT.map((e) => e.slice(1)).flatMap((e) => [e, e.toUpperCase()]) }],
     });
     if (r.canceled || !r.filePaths[0]) return null;
-    return addImport(r.filePaths[0]);
+    const done = [];
+    for (const p of r.filePaths) { try { done.push(await addImport(p)); } catch { /* not a RAW file: skip */ } }
+    if (!done.length) throw new Error('None of those are RAW photos.');
+    return done;
   });
   h('folder:add', (w, p) => addImport(String(p)));
-  h('folder:remove', async (w, f) => { const s = await loadState(); s.folders = s.folders.filter((x) => x !== f); if (s.lastFolder === f) s.lastFolder = s.folders[0] || null; await saveState(s); allowedRoots.delete(path.resolve(f)); return s; });
-  h('folder:list', (w, f) => { if (!allowedRoots.has(path.resolve(f))) throw new Error('folder not imported'); return listFolder(f); });
+  h('folder:remove', async (w, f) => { const s = await loadState(); s.folders = s.folders.filter((x) => x !== f); if (s.only) delete s.only[f]; if (s.lastFolder === f) s.lastFolder = s.folders[0] || null; await saveState(s); allowedRoots.delete(path.resolve(f)); return s; });
+  h('folder:list', async (w, f) => { if (!allowedRoots.has(path.resolve(f))) throw new Error('folder not imported'); const s = await loadState(); return listFolder(f, s.only?.[f]); });
   h('photo:thumb', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return thumbnail(file); });
   h('photo:info', (w, file) => { if (!isAllowed(file)) throw new Error('not allowed'); return info(file); });
   h('photo:decode', (w, file, maxPx, l, c) => { if (!isAllowed(file)) throw new Error('not allowed'); return decode(file, maxPx, l, c); });
