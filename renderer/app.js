@@ -567,6 +567,10 @@ overlay.addEventListener('pointerdown', (e) => {
     drag = { kind: 'crop', start: canvasToP(x, y), orig: { ...c }, edges: mode, inside: x > X && x < X + Wd && y > Y && y < Y + Hd };
   } else if (S.tool === 'wb') {
     pickWhiteBalance(canvasToS(x, y));
+  } else if (S.tool === 'lumpick') {
+    const v = brightnessAt(canvasToS(x, y)), m = (S.dev.settings.masks || []).find((q) => q.id === S.lumPickFor);
+    if (v != null && m) { normRange(m); Object.assign(m.range, { lo: Math.max(0, v - 8), hi: Math.min(100, v + 8), fadeLo: 12, fadeHi: 12 }); commit('Luminance range: picked'); }
+    setTool(null); renderMasksPanel(); requestRender();
   } else if (S.tool === 'brush') {
     drag = { kind: 'brush', last: null }; S.brush.erase = e.altKey; paintAt(x, y);
   } else if (S.zoom !== 'fit') {
@@ -682,7 +686,7 @@ function setTool(t) {
   if (t === 'crop' || t === 'brush') { S.zoom = 'fit'; S.pan = { x: 0, y: 0 }; viewer.classList.remove('zoomed'); }
   S.tool = t;
   viewer.classList.toggle('tool-brush', t === 'brush');
-  viewer.classList.toggle('tool-wb', t === 'wb');
+  viewer.classList.toggle('tool-wb', t === 'wb' || t === 'lumpick');
   if (t === 'brush' && S.module !== 'develop') setModule('develop');
   renderToolbar(); requestRender();
   if (t) {
@@ -1230,21 +1234,72 @@ async function saveMaskFor(file, kind, label, canvas, extra = {}) {
 }
 
 // Lightroom-style luminance range mask: no image file, worked out live from the photo's brightness.
-function addBrightnessMask() {
+function addBrightnessMask(kind) {
   if (!S.dev) return;
   const id = 'mask-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   S.dev.settings.masks = S.dev.settings.masks || [];
-  S.dev.settings.masks.push({ id, kind: 'luminance', label: 'Brightness', invert: false, enabled: true, range: { lo: 70, hi: 100, feather: 30 },
+  S.dev.settings.masks.push({ id, kind: 'luminance', label: kind === 'darks' ? 'Darks' : kind === 'brights' ? 'Brights' : 'Luminance range', invert: false, enabled: true,
+    range: kind === 'darks' ? { lo: 0, hi: 25, fadeLo: 0, fadeHi: 15 } : { lo: 75, hi: 100, fadeLo: 15, fadeHi: 0 },
     adj: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temp: 0, tint: 0, clarity: 0, saturation: 0 } });
   S.selMask = id; S.maskShow = true;
-  commit('Mask: Brightness'); renderMasksPanel(); requestRender();
-  toast('Brightness mask: set Darkest and Brightest. Red shows what it covers (O hides it).', 4000);
+  commit('Mask: Luminance range'); renderMasksPanel(); requestRender();
+  toast('Luminance range: drag the handles, pick Darks / Brights, or click Pick from photo. Red shows what it covers (O hides it).', 4500);
 }
-// Keep Darkest at or below Brightest.
-function fixRange(m, moved) {
-  const r = m.range; if (!r || r.lo <= r.hi) return;
-  if (moved === 'lo') r.hi = r.lo; else r.lo = r.hi;
-  syncControls(); requestRender();
+// Lightroom's luminance range: lo..hi at full strength, fading over fadeLo below and fadeHi above (0-100).
+function normRange(m) {
+  const r = m.range = m.range || { lo: 0, hi: 100 };
+  const f = (r.feather ?? 30) * 0.3;
+  if (r.fadeLo == null) r.fadeLo = r.lo > 0 ? f : 0;
+  if (r.fadeHi == null) r.fadeHi = r.hi < 100 ? f : 0;
+  delete r.feather;
+  return r;
+}
+function lumBar(m) {
+  const r = m.range;
+  const bar = el('div', { class: 'lumbar' });
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 100 30'); svg.setAttribute('preserveAspectRatio', 'none');
+  const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon'); svg.append(poly);
+  const hs = ['oLo', 'lo', 'hi', 'oHi'].map((k) => el('div', { class: 'lh ' + (k[0] === 'o' ? 'outer' : 'inner'), 'data-k': k }));
+  const label = el('div', { class: 'lumvals' });
+  bar.append(el('div', { class: 'lumgrad' }, svg), ...hs);
+  const pos = () => ({ oLo: Math.max(0, r.lo - r.fadeLo), lo: r.lo, hi: r.hi, oHi: Math.min(100, r.hi + r.fadeHi) });
+  const paint = () => {
+    const p = pos();
+    poly.setAttribute('points', `${p.oLo},30 ${p.lo},2 ${p.hi},2 ${p.oHi},30`);
+    hs.forEach((h) => { h.style.left = p[h.dataset.k] + '%'; });
+    label.textContent = `${Math.round(p.oLo)} · ${Math.round(r.lo)} – ${Math.round(r.hi)} · ${Math.round(p.oHi)}`;
+  };
+  let drag = null;
+  const val = (e) => { const b = bar.getBoundingClientRect(); return Math.max(0, Math.min(100, ((e.clientX - b.left) / b.width) * 100)); };
+  bar.addEventListener('pointerdown', (e) => {
+    bar.setPointerCapture(e.pointerId);
+    const v = val(e), p = pos();
+    // nearest handle within reach, otherwise drag the whole range if inside it
+    let best = null, bd = 4;
+    for (const k of ['lo', 'hi', 'oLo', 'oHi']) { const d = Math.abs(p[k] - v); if (d < bd) { bd = d; best = k; } }
+    drag = best ? { k: best } : (v > r.lo && v < r.hi ? { k: 'move', v0: v, lo: r.lo, hi: r.hi } : null);
+  });
+  bar.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const v = val(e);
+    if (drag.k === 'lo') r.lo = Math.min(v, r.hi);
+    else if (drag.k === 'hi') r.hi = Math.max(v, r.lo);
+    else if (drag.k === 'oLo') r.fadeLo = Math.max(0, r.lo - v);
+    else if (drag.k === 'oHi') r.fadeHi = Math.max(0, v - r.hi);
+    else { const w = drag.hi - drag.lo, lo = Math.max(0, Math.min(100 - w, drag.lo + v - drag.v0)); r.lo = lo; r.hi = lo + w; }
+    paint(); requestRender();
+  });
+  bar.addEventListener('pointerup', () => { if (!drag) return; drag = null; for (const k of ['lo', 'hi', 'fadeLo', 'fadeHi']) r[k] = Math.round(r[k] * 10) / 10; commit('Luminance range'); });
+  bar.addEventListener('dblclick', () => { Object.assign(r, m.kind === 'luminance' ? { lo: 75, hi: 100, fadeLo: 15, fadeHi: 0 } : { lo: 0, hi: 100, fadeLo: 0, fadeHi: 0 }); paint(); requestRender(); commit('Reset luminance range'); });
+  paint();
+  return el('div', {}, bar, label);
+}
+// Brightness of the photo at a spot, on the same 0-100 scale the mask uses.
+function brightnessAt(sxy) {
+  const d = S.dev, c = pipeline.samplePreview(sxy[0], sxy[1]); if (!c) return null;
+  const w = wbMultipliers(d.settings, d.info), k = Math.pow(2, d.settings.exposure + 0.25);
+  const l = (0.2126 * c[0] * w[0] + 0.7152 * c[1] * w[1] + 0.0722 * c[2] * w[2]) * k;
+  return Math.pow(Math.max(0, Math.min(1, l)), 1 / 2.2) * 100;
 }
 
 async function addMaskToPhoto(file, kind, label, canvas) {
@@ -1277,8 +1332,10 @@ function renderMasksPanel() {
   const land = el('select', { style: 'flex:1' });
   for (const [v, t] of Object.entries(LANDSCAPE)) land.append(el('option', { value: v }, t));
   b.append(
-    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky'),
-      el('button', { title: 'Select by brightness, like Lightroom\'s luminance range', onclick: addBrightnessMask }, 'Brightness')),
+    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky')),
+    el('div', { class: 'row' }, el('button', { title: 'Luminance range: select by brightness, like Lightroom', onclick: () => addBrightnessMask() }, 'Luminance range'),
+      el('button', { title: 'Select the dark parts of the photo', onclick: () => addBrightnessMask('darks') }, 'Darks'),
+      el('button', { title: 'Select the bright parts of the photo', onclick: () => addBrightnessMask('brights') }, 'Brights')),
     el('div', { class: 'row' }, obj, el('button', { onclick: pickObj }, 'Select')),
     el('div', { class: 'row' }, el('label', {}, 'Landscape'), land, el('button', { onclick: () => createMask('landscape', land.value) }, 'Select')));
   maskStatusEl = el('div', { class: 'ai-status' }); b.append(maskStatusEl); renderMaskStatus();
@@ -1311,11 +1368,12 @@ function renderMasksPanel() {
     b.append(el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, lim, 'Only some brightness')));
   }
   if (lumMask || m.range?.on) {
-    const grey = 'linear-gradient(90deg,#000,#fff)';
-    slider(b, { k: `masks.${idx}.range.lo`, label: 'Darkest', min: 0, max: 100, step: 1, fmt: String, track: grey, onDone: () => fixRange(m, 'lo') });
-    slider(b, { k: `masks.${idx}.range.hi`, label: 'Brightest', min: 0, max: 100, step: 1, fmt: String, track: grey, onDone: () => fixRange(m, 'hi') });
-    slider(b, { k: `masks.${idx}.range.feather`, label: 'Feather', min: 0, max: 100, step: 1, fmt: String });
-    b.append(el('div', { class: 'hint' }, 'Picks pixels between Darkest and Brightest (0 = black, 100 = white). Feather softens the edges. Red shows what it covers.'));
+    normRange(m);
+    b.append(el('div', { class: 'sub' }, 'Brightness range'), lumBar(m),
+      el('div', { class: 'row' }, el('button', { class: S.tool === 'lumpick' ? 'on' : '', title: 'Click the photo to select that brightness', onclick: () => { S.lumPickFor = m.id; setTool('lumpick'); } }, icon('wb', 14), ' Pick from photo'),
+        el('button', { onclick: () => { Object.assign(m.range, { lo: 0, hi: 25, fadeLo: 0, fadeHi: 15 }); renderMasksPanel(); requestRender(); commit('Range: darks'); } }, 'Darks'),
+        el('button', { onclick: () => { Object.assign(m.range, { lo: 75, hi: 100, fadeLo: 15, fadeHi: 0 }); renderMasksPanel(); requestRender(); commit('Range: brights'); } }, 'Brights')),
+      el('div', { class: 'hint' }, 'Inner handles: full strength between them. Outer handles: how softly it fades out. Drag the middle to move the whole range. Red shows what it covers (O).'));
   }
   for (const [k, label, min, max, step, fmt] of MASK_ADJ) slider(b, { k: `masks.${idx}.adj.${k}`, label, min, max, step, fmt: fmt || fmtSigned });
   maskSliderRange = [from, sliders.length - from];
