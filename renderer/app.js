@@ -81,7 +81,7 @@ async function openFolder(folder) {
   S.dev = null;
   S.tool = null;
   viewer.classList.remove('tool-wb', 'tool-brush', 'zoomed');
-  S.before = S.split = false;
+  S.before = S.split = false; viewer.classList.remove('before');
   viewer.classList.remove('split');
   S.photos = folder ? await sl.listFolder(folder) : [];
   S.selected.clear();
@@ -333,7 +333,7 @@ async function loadImageBitmap(path) {
 }
 async function ensureLocalMasks(masks) {
   for (const m of masks || []) {
-    if (pipeline.hasLocalMask(m.id)) continue;
+    if (m.kind === 'luminance' || pipeline.hasLocalMask(m.id)) continue;
     try { pipeline.setLocalMask(m.id, await loadImageBitmap(m.file)); }
     catch { toast('A mask file is missing: ' + m.label); }
   }
@@ -1229,6 +1229,24 @@ async function saveMaskFor(file, kind, label, canvas, extra = {}) {
   return { id, kind, label, file: p, invert: false, enabled: true, adj: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temp: 0, tint: 0, clarity: 0, saturation: 0 }, ...extra };
 }
 
+// Lightroom-style luminance range mask: no image file, worked out live from the photo's brightness.
+function addBrightnessMask() {
+  if (!S.dev) return;
+  const id = 'mask-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  S.dev.settings.masks = S.dev.settings.masks || [];
+  S.dev.settings.masks.push({ id, kind: 'luminance', label: 'Brightness', invert: false, enabled: true, range: { lo: 70, hi: 100, feather: 30 },
+    adj: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temp: 0, tint: 0, clarity: 0, saturation: 0 } });
+  S.selMask = id; S.maskShow = true;
+  commit('Mask: Brightness'); renderMasksPanel(); requestRender();
+  toast('Brightness mask: set Darkest and Brightest. Red shows what it covers (O hides it).', 4000);
+}
+// Keep Darkest at or below Brightest.
+function fixRange(m, moved) {
+  const r = m.range; if (!r || r.lo <= r.hi) return;
+  if (moved === 'lo') r.hi = r.lo; else r.lo = r.hi;
+  syncControls(); requestRender();
+}
+
 async function addMaskToPhoto(file, kind, label, canvas) {
   const m = await saveMaskFor(file, kind, label, canvas), id = m.id;
   if (S.dev && S.dev.file === file) {
@@ -1259,7 +1277,8 @@ function renderMasksPanel() {
   const land = el('select', { style: 'flex:1' });
   for (const [v, t] of Object.entries(LANDSCAPE)) land.append(el('option', { value: v }, t));
   b.append(
-    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky')),
+    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky'),
+      el('button', { title: 'Select by brightness, like Lightroom\'s luminance range', onclick: addBrightnessMask }, 'Brightness')),
     el('div', { class: 'row' }, obj, el('button', { onclick: pickObj }, 'Select')),
     el('div', { class: 'row' }, el('label', {}, 'Landscape'), land, el('button', { onclick: () => createMask('landscape', land.value) }, 'Select')));
   maskStatusEl = el('div', { class: 'ai-status' }); b.append(maskStatusEl); renderMaskStatus();
@@ -1282,8 +1301,22 @@ function renderMasksPanel() {
   b.append(el('div', { class: 'sub' }, m.label),
     el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, show, 'Overlay (O)'),
       el('button', { onclick: () => { m.invert = !m.invert; renderMasksPanel(); requestRender(); commit('Invert mask'); } }, 'Invert'),
-      el('button', { title: 'Copy this mask to the AI brush', onclick: () => maskToBrush(m) }, '→ AI brush')));
+      ...(m.kind === 'luminance' ? [] : [el('button', { title: 'Copy this mask to the AI brush', onclick: () => maskToBrush(m) }, '→ AI brush')])));
   const from = sliders.length;
+  // Brightness range: the whole mask for a Brightness mask, an optional limit for the others.
+  const lumMask = m.kind === 'luminance';
+  if (!lumMask) {
+    const lim = el('input', { type: 'checkbox' }); lim.checked = !!m.range?.on;
+    lim.addEventListener('change', () => { m.range = { lo: 0, hi: 100, feather: 30, ...m.range, on: lim.checked }; renderMasksPanel(); requestRender(); commit(`Brightness range ${lim.checked ? 'on' : 'off'}`); });
+    b.append(el('div', { class: 'row' }, el('label', { style: 'display:flex;gap:4px;align-items:center;width:auto' }, lim, 'Only some brightness')));
+  }
+  if (lumMask || m.range?.on) {
+    const grey = 'linear-gradient(90deg,#000,#fff)';
+    slider(b, { k: `masks.${idx}.range.lo`, label: 'Darkest', min: 0, max: 100, step: 1, fmt: String, track: grey, onDone: () => fixRange(m, 'lo') });
+    slider(b, { k: `masks.${idx}.range.hi`, label: 'Brightest', min: 0, max: 100, step: 1, fmt: String, track: grey, onDone: () => fixRange(m, 'hi') });
+    slider(b, { k: `masks.${idx}.range.feather`, label: 'Feather', min: 0, max: 100, step: 1, fmt: String });
+    b.append(el('div', { class: 'hint' }, 'Picks pixels between Darkest and Brightest (0 = black, 100 = white). Feather softens the edges. Red shows what it covers.'));
+  }
   for (const [k, label, min, max, step, fmt] of MASK_ADJ) slider(b, { k: `masks.${idx}.adj.${k}`, label, min, max, step, fmt: fmt || fmtSigned });
   maskSliderRange = [from, sliders.length - from];
 }
@@ -1422,10 +1455,11 @@ function renderToolbar() {
     }, 'Masks'));
   }
   t.append(nav, tools, el('div',{class:'group compare'},
-    action('before','Before / after (\\)',()=>{S.before=!S.before; S.split=false; viewer.classList.remove('split'); renderToolbar(); requestRender();},'',S.before?'on':''),
+    action('before','Show the whole photo before your edits (\\)',toggleBefore,S.before?'Before':'After',S.before?'on':''),
     action('split','Split comparison (Y)',toggleSplit,'',S.split?'on':'')));
 }
-function toggleSplit() { S.split = !S.split; S.before = false; viewer.classList.toggle('split', S.split); renderToolbar(); requestRender(); }
+function toggleBefore() { S.before = !S.before; S.split = false; viewer.classList.remove('split'); viewer.classList.toggle('before', S.before); renderToolbar(); requestRender(); }
+function toggleSplit() { S.split = !S.split; S.before = false; viewer.classList.remove('before'); viewer.classList.toggle('split', S.split); renderToolbar(); requestRender(); }
 
 // ---------------- export ----------------
 async function openExport() {
@@ -1544,7 +1578,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'p' || k === 'P') setFlag(1);
   else if (k === 'x' || k === 'X') setFlag(-1);
   else if (k === 'u' || k === 'U') setFlag(0);
-  else if (k === '\\' && S.dev) { S.before = !S.before; S.split = false; viewer.classList.remove('split'); renderToolbar(); requestRender(); }
+  else if (k === '\\' && S.dev) toggleBefore();
   else if ((k === 'y' || k === 'Y') && S.dev) toggleSplit();
   else if ((k === 'j' || k === 'J') && S.dev) toggleClip(S.clip === 3 ? 3 : 3 & ~(S.clip || 0));
   else if ((k === 'z' || k === 'Z') && S.dev) { const r = imgRect(); zoomTo(r.x + r.w / 2, r.y + r.h / 2); }

@@ -174,7 +174,9 @@ input[type=range]:active::-webkit-slider-thumb { transform:scale(1.16) }
 #viewer.hand.zoomed #overlay:active { cursor:grabbing!important }
 #ba-labels { position:absolute; top:8px; left:0; right:0; display:none; justify-content:space-around; pointer-events:none }
 #viewer.split #ba-labels { display:flex }
-#ba-labels span,#guidance:not(:empty),#status:not(:empty),#toast { border-radius:16px; padding:6px 13px; border:1px solid #ffffff21; background:#202024db; backdrop-filter:blur(20px); box-shadow:0 3px 15px #0003; font-size:12px; color:var(--bright); pointer-events:none }
+#before-tag { position:absolute; top:8px; left:0; right:0; display:none; justify-content:center; pointer-events:none }
+#viewer.before #before-tag { display:flex }
+#ba-labels span,#before-tag span,#guidance:not(:empty),#status:not(:empty),#toast { border-radius:16px; padding:6px 13px; border:1px solid #ffffff21; background:#202024db; backdrop-filter:blur(20px); box-shadow:0 3px 15px #0003; font-size:12px; color:var(--bright); pointer-events:none }
 #guidance { position:absolute; left:50%; transform:translateX(-50%); bottom:3px; white-space:nowrap }
 #toolbar { height:59px; padding-bottom:6px; justify-content:space-between; font-size:12px }
 .tools { background:linear-gradient(#37373b,#29292d); border:1px solid #ffffff17; border-radius:20px; box-shadow:0 4px 12px #0003 }

@@ -41,7 +41,7 @@ uniform vec3 uHsl[8];
 uniform int uMaskOn, uNeutral, uClip; uniform vec3 uBg;
 // Local masks (Masks panel): up to 8. uLA = exposure, highlights, shadows, contrast; uLB = temp, tint, saturation, invert.
 uniform sampler2D uLM0, uLM1, uLM2, uLM3, uLM4, uLM5, uLM6, uLM7;
-uniform vec4 uLA[8], uLB[8], uLC[8]; uniform int uLN, uLShow;
+uniform vec4 uLA[8], uLB[8], uLC[8], uLR[8]; uniform int uLN, uLShow;
 
 out vec4 o;
 
@@ -62,6 +62,12 @@ vec3 hsl2rgb(vec3 h){
 }
 // 8 hue bands, triangular weights between neighbouring centres (degrees).
 const float CENT[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0, 360.0);
+
+float rangeW(vec4 r, float l) {
+  if (r.x < 0.5) return 1.0;
+  float f = max(r.w, 1e-3);
+  return smoothstep(r.y - f, r.y, l) * (1.0 - smoothstep(r.z, r.z + f, l));
+}
 
 void main(){
   vec2 px = vec2(gl_FragCoord.x, uTargetH - gl_FragCoord.y);
@@ -90,14 +96,17 @@ void main(){
   }
 
   // local masks: how much each mask covers this pixel, and the summed local adjustments
-  float m0 = uLN > 0 ? abs(uLB[0].w - texture(uLM0, s).r) : 0.0;
-  float m1 = uLN > 1 ? abs(uLB[1].w - texture(uLM1, s).r) : 0.0;
-  float m2 = uLN > 2 ? abs(uLB[2].w - texture(uLM2, s).r) : 0.0;
-  float m3 = uLN > 3 ? abs(uLB[3].w - texture(uLM3, s).r) : 0.0;
-  float m4 = uLN > 4 ? abs(uLB[4].w - texture(uLM4, s).r) : 0.0;
-  float m5 = uLN > 5 ? abs(uLB[5].w - texture(uLM5, s).r) : 0.0;
-  float m6 = uLN > 6 ? abs(uLB[6].w - texture(uLM6, s).r) : 0.0;
-  float m7 = uLN > 7 ? abs(uLB[7].w - texture(uLM7, s).r) : 0.0;
+  // brightness range (Lightroom's luminance range): uLR = (mode, low, high, feather), mode 0 off,
+  // 1 = limits a drawn/AI mask, 2 = brightness-only mask. Measured on the photo before local edits.
+  float rl = pow(clamp(lum(c * uWB * exp2(uExpo + 0.25)), 0.0, 1.0), 1.0 / 2.2);
+  float m0 = uLN > 0 ? abs(uLB[0].w - (uLR[0].x > 1.5 ? 1.0 : texture(uLM0, s).r) * rangeW(uLR[0], rl)) : 0.0;
+  float m1 = uLN > 1 ? abs(uLB[1].w - (uLR[1].x > 1.5 ? 1.0 : texture(uLM1, s).r) * rangeW(uLR[1], rl)) : 0.0;
+  float m2 = uLN > 2 ? abs(uLB[2].w - (uLR[2].x > 1.5 ? 1.0 : texture(uLM2, s).r) * rangeW(uLR[2], rl)) : 0.0;
+  float m3 = uLN > 3 ? abs(uLB[3].w - (uLR[3].x > 1.5 ? 1.0 : texture(uLM3, s).r) * rangeW(uLR[3], rl)) : 0.0;
+  float m4 = uLN > 4 ? abs(uLB[4].w - (uLR[4].x > 1.5 ? 1.0 : texture(uLM4, s).r) * rangeW(uLR[4], rl)) : 0.0;
+  float m5 = uLN > 5 ? abs(uLB[5].w - (uLR[5].x > 1.5 ? 1.0 : texture(uLM5, s).r) * rangeW(uLR[5], rl)) : 0.0;
+  float m6 = uLN > 6 ? abs(uLB[6].w - (uLR[6].x > 1.5 ? 1.0 : texture(uLM6, s).r) * rangeW(uLR[6], rl)) : 0.0;
+  float m7 = uLN > 7 ? abs(uLB[7].w - (uLR[7].x > 1.5 ? 1.0 : texture(uLM7, s).r) * rangeW(uLR[7], rl)) : 0.0;
   vec4 LA = m0 * uLA[0] + m1 * uLA[1] + m2 * uLA[2] + m3 * uLA[3] + m4 * uLA[4] + m5 * uLA[5] + m6 * uLA[6] + m7 * uLA[7];
   vec3 LB = m0 * uLB[0].xyz + m1 * uLB[1].xyz + m2 * uLB[2].xyz + m3 * uLB[3].xyz + m4 * uLB[4].xyz + m5 * uLB[5].xyz + m6 * uLB[6].xyz + m7 * uLB[7].xyz;
   float LCl = m0 * uLC[0].x + m1 * uLC[1].x + m2 * uLC[2].x + m3 * uLC[3].x + m4 * uLC[4].x + m5 * uLC[5].x + m6 * uLC[6].x + m7 * uLC[7].x;
@@ -372,19 +381,21 @@ export class Pipeline {
     gl.uniform3fv(u.uHsl, hsl);
     gl.uniform3f(u.uBg, ...(o.bg || [0.102, 0.102, 0.106]));
     // local masks
-    const masks = before ? [] : (st.masks || []).filter((m) => m.enabled !== false && this.localTex.has(m.id)).slice(0, 8);
-    const LA = new Float32Array(32), LB = new Float32Array(32), LC = new Float32Array(32);
+    const masks = before ? [] : (st.masks || []).filter((m) => m.enabled !== false && (m.kind === 'luminance' || this.localTex.has(m.id))).slice(0, 8);
+    const LA = new Float32Array(32), LB = new Float32Array(32), LC = new Float32Array(32), LR = new Float32Array(32);
     let show = -1;
     masks.forEach((m, i) => {
       const a = m.adj || {};
       LA.set([(a.exposure || 0), (a.highlights || 0) / 100, (a.shadows || 0) / 100, (a.contrast || 0) / 100], i * 4);
       LB.set([(a.temp || 0) / 100, (a.tint || 0) / 100, (a.saturation || 0) / 100, m.invert ? 1 : 0], i * 4);
       LC[i * 4] = (a.clarity || 0) / 100;
-      this.bindTex(3 + i, this.localTex.get(m.id), u['uLM' + i]);
+      const lum = m.kind === 'luminance', r = m.range;
+      if (lum || (r && r.on)) LR.set([lum ? 2 : 1, (r?.lo ?? 0) / 100, (r?.hi ?? 100) / 100, ((r?.feather ?? 30) / 100) * 0.3], i * 4);
+      this.bindTex(3 + i, lum ? this.curveTex : this.localTex.get(m.id), u['uLM' + i]);
       if (o.showLocal && o.showLocal === m.id) show = i;
     });
     for (let i = masks.length; i < 8; i++) this.bindTex(3 + i, this.curveTex, u['uLM' + i]);
-    gl.uniform4fv(u.uLA, LA); gl.uniform4fv(u.uLB, LB); gl.uniform4fv(u.uLC, LC);
+    gl.uniform4fv(u.uLA, LA); gl.uniform4fv(u.uLB, LB); gl.uniform4fv(u.uLC, LC); gl.uniform4fv(u.uLR, LR);
     gl.uniform1i(u.uLN, masks.length); gl.uniform1i(u.uLShow, show);
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
