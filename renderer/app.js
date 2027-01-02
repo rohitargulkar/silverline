@@ -30,7 +30,7 @@ const S = {
   state: null, folder: null, photos: [], cur: -1, selected: new Set(),
   module: 'library', libView: 'grid', filter: 'all',
   dev: null, tool: null, before: false, split: false, zoom: 'fit', pan: { x: 0, y: 0 },
-  presets: [], clipboard: null, brush: { size: 60, erase: false, feather: 30 }, aiBusy: false, aiJob: null, selMask: null, maskShow: true, hslTab: 'hue',
+  presets: [], clipboard: null, brush: { size: 60, erase: false, feather: 30 }, mbrush: { size: 80, feather: 50, flow: 100, erase: false }, aiBusy: false, aiJob: null, selMask: null, maskShow: true, hslTab: 'hue',
 };
 let pipeline, openToken = 0;
 const app = $('#app'), viewer = $('#viewer'), glCanvas = $('#gl'), overlay = $('#overlay');
@@ -331,10 +331,12 @@ async function loadImageBitmap(path) {
   const r = await fetch(sl.fileURL(path));
   return createImageBitmap(await r.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
 }
+const maskFileLoaded = new Map();   // mask id -> file its texture came from
 async function ensureLocalMasks(masks) {
   for (const m of masks || []) {
-    if (m.kind === 'luminance' || pipeline.hasLocalMask(m.id)) continue;
-    try { pipeline.setLocalMask(m.id, await loadImageBitmap(m.file)); }
+    if (m.kind === 'luminance') continue;
+    if (pipeline.hasLocalMask(m.id) && (maskFileLoaded.get(m.id) ?? m.file) === m.file) continue;
+    try { pipeline.setLocalMask(m.id, await loadImageBitmap(m.file)); maskFileLoaded.set(m.id, m.file); if (mEdit && mEdit.id === m.id) mEdit = null; }
     catch { toast('A mask file is missing: ' + m.label); }
   }
 }
@@ -476,6 +478,18 @@ function draw() {
 
 // ---------------- overlay: crop frame, brush cursor ----------------
 let pointer = null;
+// Rule of thirds (and a fine grid while rotating, to line up horizons), like Lightroom.
+let rotatingUntil = 0, gridTimer = null;
+function showRotateGrid() {
+  rotatingUntil = performance.now() + 900;
+  clearTimeout(gridTimer); gridTimer = setTimeout(requestRender, 950);
+}
+function drawThirds(x, y, w, h, dpr, fine) {
+  const lines = (n) => { octx.beginPath(); for (let k = 1; k < n; k++) { octx.moveTo(x + (w * k) / n, y); octx.lineTo(x + (w * k) / n, y + h); octx.moveTo(x, y + (h * k) / n); octx.lineTo(x + w, y + (h * k) / n); } octx.stroke(); };
+  if (fine) { octx.strokeStyle = 'rgba(255,255,255,0.22)'; octx.lineWidth = 1; lines(9); }
+  octx.strokeStyle = 'rgba(0,0,0,0.35)'; octx.lineWidth = 2.5 * dpr; lines(3);
+  octx.strokeStyle = 'rgba(255,255,255,0.8)'; octx.lineWidth = 1 * dpr; lines(3);
+}
 function drawOverlay(r) {
   octx.clearRect(0, 0, overlay.width, overlay.height);
   const dpr = window.devicePixelRatio || 1;
@@ -484,15 +498,23 @@ function drawOverlay(r) {
     const x = r.x + c.x * r.w, y = r.y + c.y * r.h, w = c.w * r.w, h = c.h * r.h;
     octx.fillStyle = 'rgba(0,0,0,0.55)';
     octx.beginPath(); octx.rect(0, 0, overlay.width, overlay.height); octx.rect(x, y, w, h); octx.fill('evenodd');
-    octx.strokeStyle = 'rgba(255,255,255,0.35)'; octx.lineWidth = 1;
-    octx.beginPath();
-    for (let k = 1; k < 3; k++) { octx.moveTo(x + (w * k) / 3, y); octx.lineTo(x + (w * k) / 3, y + h); octx.moveTo(x, y + (h * k) / 3); octx.lineTo(x + w, y + (h * k) / 3); }
-    octx.stroke();
+    drawThirds(x, y, w, h, dpr, performance.now() < rotatingUntil);
     octx.strokeStyle = '#fff'; octx.lineWidth = 1.5 * dpr; octx.strokeRect(x, y, w, h);
     const L = 16 * dpr; octx.lineWidth = 4 * dpr;
     for (const [cx, cy, sx, sy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
       octx.beginPath(); octx.moveTo(cx, cy + sy * L); octx.lineTo(cx, cy); octx.lineTo(cx + sx * L, cy); octx.stroke();
     }
+  }
+  // Rotating outside the crop tool: the grid over the whole (cropped) photo.
+  if (S.tool !== 'crop' && performance.now() < rotatingUntil) drawThirds(r.x, r.y, r.w, r.h, dpr, true);
+  if (S.tool === 'mbrush' && pointer) {
+    const R = S.mbrush.size * dpr / 2;
+    octx.strokeStyle = '#fff'; octx.lineWidth = 1.5 * dpr; octx.beginPath(); octx.arc(pointer.x, pointer.y, R, 0, Math.PI * 2); octx.stroke();
+    octx.strokeStyle = '#000'; octx.lineWidth = 1 * dpr; octx.beginPath(); octx.arc(pointer.x, pointer.y, R + 1.5 * dpr, 0, Math.PI * 2); octx.stroke();
+    if (S.mbrush.feather > 0) { octx.setLineDash([4 * dpr, 4 * dpr]); octx.strokeStyle = 'rgba(255,255,255,0.8)'; octx.beginPath(); octx.arc(pointer.x, pointer.y, Math.max(1, R * (1 - S.mbrush.feather / 100)), 0, Math.PI * 2); octx.stroke(); octx.setLineDash([]); }
+    // + or − in the middle
+    octx.strokeStyle = '#fff'; octx.lineWidth = 1.5 * dpr; const q = 4 * dpr; octx.beginPath(); octx.moveTo(pointer.x - q, pointer.y); octx.lineTo(pointer.x + q, pointer.y);
+    if (!S.mbrush.erase) { octx.moveTo(pointer.x, pointer.y - q); octx.lineTo(pointer.x, pointer.y + q); } octx.stroke();
   }
   if (S.tool === 'brush' && pointer) {
     octx.strokeStyle = '#fff'; octx.lineWidth = 1.5 * dpr;
@@ -535,6 +557,22 @@ function shrinkToFit(c) {
   const m = lo, t = { ...c, w: c.w * m, h: c.h * m, x: cx - (c.w * m) / 2, y: cy - (c.h * m) / 2 };
   return cropValid(t) ? t : { ...c, x: 0.5 - (c.w * m) / 2, y: 0.5 - (c.h * m) / 2, w: c.w * m, h: c.h * m };
 }
+// When rotating: the biggest crop with the same shape that still fits inside the photo.
+// Keeps the crop where you put it, unless centring it lets it be clearly bigger.
+function biggestCrop(c) {
+  const ratio = c.w / c.h;
+  const fit = (cx, cy) => {
+    let lo = 0, hi = Math.min(1 / c.w, 1 / c.h);   // scale factor: up to the whole photo
+    const at = (m) => { const w = c.w * m, h = w / ratio; return { ...c, w, h, x: cx - w / 2, y: cy - h / 2 }; };
+    const ok = (m) => { const t = at(m); return cropValid(t) && t.x >= -1e-4 && t.y >= -1e-4 && t.x + t.w <= 1.0001 && t.y + t.h <= 1.0001; };
+    lo = 0.02 / Math.min(c.w, c.h); if (!ok(lo)) return null;
+    for (let k = 0; k < 32; k++) { const m = (lo + hi) / 2; if (ok(m)) lo = m; else hi = m; }
+    return at(lo);
+  };
+  const here = fit(c.x + c.w / 2, c.y + c.h / 2), mid = fit(0.5, 0.5);
+  if (!here) return mid || c;
+  return mid && mid.w > here.w * 1.1 ? mid : here;
+}
 const ASPECTS = { original: null, free: 0, '1:1': 1, '4:5': 4 / 5, '5:4': 5 / 4, '3:2': 3 / 2, '2:3': 2 / 3, '16:9': 16 / 9, '9:16': 9 / 16 };
 function cropRatio(c) {
   const a = ASPECTS[c.aspect];
@@ -573,6 +611,10 @@ overlay.addEventListener('pointerdown', (e) => {
     setTool(null); renderMasksPanel(); requestRender();
   } else if (S.tool === 'brush') {
     drag = { kind: 'brush', last: null }; S.brush.erase = e.altKey; paintAt(x, y);
+  } else if (S.tool === 'mbrush') {
+    const m = selMaskObj();
+    if (!m || !mEdit || mEdit.id !== m.id || mEdit.file !== m.file) { if (m) prepareMaskEdit(m).catch(() => {}); return; }
+    drag = { kind: 'mbrush', last: null, erase: S.mbrush.erase !== e.altKey }; mStrokeBegin(); mPaintAt(x, y);
   } else if (S.zoom !== 'fit') {
     drag = { kind: 'pan', x, y, pan: { ...S.pan }, moved: false };
   }
@@ -580,8 +622,9 @@ overlay.addEventListener('pointerdown', (e) => {
 overlay.addEventListener('pointermove', (e) => {
   const dpr = window.devicePixelRatio || 1, x = e.offsetX * dpr, y = e.offsetY * dpr;
   pointer = { x, y };
-  if (S.tool === 'brush') requestRender();
+  if (S.tool === 'brush' || S.tool === 'mbrush') requestRender();
   if (!drag) return;
+  if (drag.kind === 'mbrush') mPaintAt(x, y);
   if (drag.kind === 'pan') { S.pan = { x: drag.pan.x + x - drag.x, y: drag.pan.y + y - drag.y }; drag.moved = true; requestRender(); }
   if (drag.kind === 'brush') paintAt(x, y);
   if (drag.kind === 'crop') {
@@ -608,9 +651,10 @@ overlay.addEventListener('pointerup', () => {
   if (!drag) return;
   if (drag.kind === 'crop') commit('Crop');
   if (drag.kind === 'brush') { pipeline.setMask(maskCanvas); }
+  if (drag.kind === 'mbrush') { const er = drag.erase; drag = null; mStrokeEnd(er).catch((err) => toast('Could not save the mask: ' + err.message)); return; }
   drag = null;
 });
-overlay.addEventListener('pointerleave', () => { pointer = null; if (S.tool === 'brush') requestRender(); });
+overlay.addEventListener('pointerleave', () => { pointer = null; if (S.tool === 'brush' || S.tool === 'mbrush') requestRender(); });
 // Double-click: finish a crop, otherwise switch between fit and the last zoom (100%) at that spot.
 overlay.addEventListener('dblclick', (e) => {
   if (!S.dev) return;
@@ -665,6 +709,78 @@ function paintAt(x, y) {
   if (!maskUploadPending) { maskUploadPending = true; requestAnimationFrame(() => { maskUploadPending = false; pipeline.setMask(maskCanvas); requestRender(); }); }
 }
 
+// ---------------- mask brush (add to / erase from a mask, like Lightroom) ----------------
+let mEdit = null;   // { id, file, canvas, ctx, base, stroke, sctx }
+const selMaskObj = () => (S.dev?.settings.masks || []).find((m) => m.id === S.selMask);
+async function prepareMaskEdit(m) {
+  if (mEdit && mEdit.id === m.id && mEdit.file === m.file) return mEdit;
+  const img = await loadImageBitmap(m.file);
+  const mk = () => { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; return c; };
+  const canvas = mk(), base = mk(), stroke = mk();
+  canvas.getContext('2d').drawImage(img, 0, 0);
+  return (mEdit = { id: m.id, file: m.file, canvas, ctx: canvas.getContext('2d'), base, stroke, sctx: stroke.getContext('2d') });
+}
+async function startMaskBrush(erase) {
+  const m = selMaskObj(); if (!m || m.kind === 'luminance') return;
+  S.mbrush.erase = erase;
+  try { await prepareMaskEdit(m); } catch { return toast('This mask\'s file is missing.'); }
+  if (S.tool !== 'mbrush') setTool('mbrush'); else { renderMasksPanel(); requestRender(); }
+}
+async function addBrushMask() {
+  if (!S.dev) return;
+  const ps = S.dev.previewSize, k = 1536 / Math.max(ps.w, ps.h);
+  const c = document.createElement('canvas'); c.width = Math.round(ps.w * k); c.height = Math.round(ps.h * k);
+  const cx = c.getContext('2d'); cx.fillStyle = '#000'; cx.fillRect(0, 0, c.width, c.height);
+  const m = await saveMaskFor(S.dev.file, 'brush', 'Brush', c);
+  pipeline.setLocalMask(m.id, c); maskFileLoaded.set(m.id, m.file);
+  S.dev.settings.masks.push(m); S.selMask = m.id; S.maskShow = true;
+  commit('Mask: Brush'); await startMaskBrush(false);
+  toast('Paint where you want the mask. ⌥ erases. Then set the sliders below.', 3500);
+}
+function mStrokeBegin() {
+  const e = mEdit; e.base.getContext('2d').clearRect(0, 0, e.base.width, e.base.height);
+  e.base.getContext('2d').drawImage(e.canvas, 0, 0);
+  e.sctx.clearRect(0, 0, e.stroke.width, e.stroke.height);
+}
+function mStamp(px, py, radius) {
+  const c = mEdit.sctx, hard = 1 - S.mbrush.feather / 100;
+  if (hard >= 0.99) { c.fillStyle = '#fff'; }
+  else {
+    const g = c.createRadialGradient(px, py, radius * hard, px, py, radius);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(1, 'rgba(255,255,255,0)'); c.fillStyle = g;
+  }
+  c.beginPath(); c.arc(px, py, radius, 0, Math.PI * 2); c.fill();
+}
+let mUploadPending = false;
+function mPaintAt(x, y) {
+  const e = mEdit, s = canvasToS(x, y), r = imgRect();
+  const px = s[0] * e.canvas.width, py = s[1] * e.canvas.height;
+  const radius = Math.max(0.5, ((S.mbrush.size * (window.devicePixelRatio || 1)) / 2) * (e.canvas.width / (r.w / viewCrop().w)));
+  const last = drag.last, step = Math.max(1, radius * 0.15);
+  if (last) { const d = Math.hypot(px - last[0], py - last[1]); for (let t = step; t < d; t += step) mStamp(last[0] + (px - last[0]) * t / d, last[1] + (py - last[1]) * t / d, radius); }
+  mStamp(px, py, radius); drag.last = [px, py];
+  // mask = stroke start + this stroke at Flow strength (added, or erased with ⌥ / Erase)
+  e.ctx.globalCompositeOperation = 'copy'; e.ctx.drawImage(e.base, 0, 0);
+  e.ctx.globalCompositeOperation = drag.erase ? 'destination-out' : 'source-over';
+  e.ctx.globalAlpha = S.mbrush.flow / 100; e.ctx.drawImage(e.stroke, 0, 0);
+  e.ctx.globalAlpha = 1; e.ctx.globalCompositeOperation = 'source-over';
+  if (drag.erase) { e.ctx.globalCompositeOperation = 'destination-over'; e.ctx.fillStyle = '#000'; e.ctx.fillRect(0, 0, e.canvas.width, e.canvas.height); e.ctx.globalCompositeOperation = 'source-over'; }
+  if (!mUploadPending) { mUploadPending = true; requestAnimationFrame(() => { mUploadPending = false; if (mEdit) pipeline.setLocalMask(mEdit.id, mEdit.canvas); requestRender(); }); }
+}
+async function mStrokeEnd(erase) {
+  const e = mEdit, m = selMaskObj(), file = S.dev?.file; if (!e || !m || m.id !== e.id || !file) return;
+  pipeline.setLocalMask(e.id, e.canvas);
+  // each stroke gets its own file so undo can go back to the previous one
+  const p = await sl.saveMask(file, `${m.id}-b${Date.now().toString(36)}`, pngBase64(e.canvas));
+  m.file = p; e.file = p; maskFileLoaded.set(m.id, p);
+  commit(erase ? 'Mask erase' : 'Mask brush');
+}
+function mBrushSlider(key, label, min, max, unit = '') {
+  const r = el('input', { type: 'range', min, max, value: S.mbrush[key] }), v = el('span', { class: 'info' }, S.mbrush[key] + unit);
+  r.addEventListener('input', () => { S.mbrush[key] = +r.value; v.textContent = r.value + unit; requestRender(); });
+  return el('div', { class: 'row' }, el('label', {}, label), r, v);
+}
+
 // ---------------- white balance dropper ----------------
 function pickWhiteBalance(s) {
   const d = S.dev, c = pipeline.samplePreview(s[0], s[1]); if (!c) return;
@@ -685,7 +801,8 @@ function setTool(t) {
   if (t && !S.dev) return;
   if (t === 'crop' || t === 'brush') { S.zoom = 'fit'; S.pan = { x: 0, y: 0 }; viewer.classList.remove('zoomed'); }
   S.tool = t;
-  viewer.classList.toggle('tool-brush', t === 'brush');
+  viewer.classList.toggle('tool-brush', t === 'brush' || t === 'mbrush');
+  if (t === 'mbrush' || S.tool === null) renderMasksPanel();
   viewer.classList.toggle('tool-wb', t === 'wb' || t === 'lumpick');
   if (t === 'brush' && S.module !== 'develop') setModule('develop');
   renderToolbar(); requestRender();
@@ -727,7 +844,7 @@ const tempScale = {
   fromPos: (p) => Math.round((p <= 500 ? 2000 * Math.pow(TEMP_MID / 2000, p / 500) : TEMP_MID * Math.pow(50000 / TEMP_MID, (p - 500) / 500)) / 50) * 50,
 };
 
-function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigned, track, onDone, scale }) {
+function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigned, track, onDone, onSet, scale }) {
   const range = scale ? el('input', { type: 'range', min: 0, max: 1000, step: 1 }) : el('input', { type: 'range', min, max, step });
   const num = el('input', { type: 'text' });
   const lab = el('label', { title: 'Double-click to reset' }, label);
@@ -742,7 +859,7 @@ function slider(parent, { k, label, min, max, step = 1, cls = '', fmt = fmtSigne
     row.style.setProperty('--start', Math.min(origin, pct) + '%');
     row.style.setProperty('--end', Math.max(origin, pct) + '%');
     row.classList.toggle('adjusted', !!S.dev && (getPath(S.dev.base, k) ?? 0) !== v); };
-  const set = (v) => { setPath(S.dev.settings, k, clamp(+v, min, max)); show(); requestRender(); };
+  const set = (v) => { setPath(S.dev.settings, k, clamp(+v, min, max)); onSet && onSet(); show(); requestRender(); };
   const done = () => { commit(`${label} ${fmt(+(+get()).toFixed(step < 1 ? 2 : 0))}`); onDone && onDone(); };
   range.addEventListener('input', () => S.dev && set(scale ? scale.fromPos(+range.value) : range.value));
   range.addEventListener('change', () => S.dev && done());
@@ -957,8 +1074,8 @@ function renderRight() {
     asp.value = S.dev?.settings.crop.aspect || 'original';
     b.append(el('div', { class: 'row' }, el('button', { 'data-tool': 'crop', class: S.tool === 'crop' ? 'on' : '', onclick: () => setTool('crop') }, icon('crop',14), 'Crop'), el('label', {}, 'Aspect'), asp,
       el('button', { onclick: () => { S.dev.settings.crop = { x: 0, y: 0, w: 1, h: 1, angle: 0, aspect: 'original' }; asp.value = 'original'; syncControls(); requestRender(); commit('Reset crop'); } }, 'Reset')));
-    const angle = slider(b, { k: 'crop.angle', label: 'Angle', min: -45, max: 45, step: 0.1, fmt: (v) => v.toFixed(1) + '°' });
-    angle.querySelector('input[type=range]').addEventListener('input', () => { S.dev.settings.crop = shrinkToFit(S.dev.settings.crop); requestRender(); });
+    // Rotating keeps the crop as big as it can be (typing a value or double-click reset too).
+    slider(b, { k: 'crop.angle', label: 'Angle', min: -45, max: 45, step: 0.1, fmt: (v) => v.toFixed(1) + '°', onSet: () => { S.dev.settings.crop = biggestCrop(S.dev.settings.crop); showRotateGrid(); } });
   }, { id: 'crop', open: false }));
   R.append(panel('Masks', (b) => { masksBodyEl = b; }, { id: 'masks' }));
   renderMasksPanel();
@@ -1332,7 +1449,7 @@ function renderMasksPanel() {
   const land = el('select', { style: 'flex:1' });
   for (const [v, t] of Object.entries(LANDSCAPE)) land.append(el('option', { value: v }, t));
   b.append(
-    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky')),
+    el('div', { class: 'row' }, el('button', { onclick: () => createMask('subject') }, 'Subject'), el('button', { onclick: () => createMask('people') }, 'People'), el('button', { onclick: () => createMask('sky') }, 'Sky'), el('button', { title: 'Paint a mask by hand', onclick: () => addBrushMask() }, 'Brush')),
     el('div', { class: 'row' }, el('button', { title: 'Luminance range: select by brightness, like Lightroom', onclick: () => addBrightnessMask() }, 'Luminance range'),
       el('button', { title: 'Select the dark parts of the photo', onclick: () => addBrightnessMask('darks') }, 'Darks'),
       el('button', { title: 'Select the bright parts of the photo', onclick: () => addBrightnessMask('brights') }, 'Brights')),
@@ -1360,6 +1477,16 @@ function renderMasksPanel() {
       el('button', { onclick: () => { m.invert = !m.invert; renderMasksPanel(); requestRender(); commit('Invert mask'); } }, 'Invert'),
       ...(m.kind === 'luminance' ? [] : [el('button', { title: 'Copy this mask to the AI brush', onclick: () => maskToBrush(m) }, '→ AI brush')])));
   const from = sliders.length;
+  // Paint on the mask: add (Brush) or take away (Erase).
+  if (m.kind !== 'luminance') {
+    const act = S.tool === 'mbrush';
+    b.append(el('div', { class: 'row' },
+      el('button', { class: act && !S.mbrush.erase ? 'on' : '', title: 'Paint to add to this mask', onclick: () => (act && !S.mbrush.erase ? setTool(null) : startMaskBrush(false)) }, icon('wb', 14), ' Brush'),
+      el('button', { class: act && S.mbrush.erase ? 'on' : '', title: 'Paint to take away from this mask', onclick: () => (act && S.mbrush.erase ? setTool(null) : startMaskBrush(true)) }, 'Erase'),
+      ...(act ? [el('button', { onclick: () => setTool(null) }, 'Done')] : [])));
+    if (act) b.append(mBrushSlider('size', 'Size', 5, 600), mBrushSlider('feather', 'Feather', 0, 100, '%'), mBrushSlider('flow', 'Flow', 1, 100, '%'),
+      el('div', { class: 'hint' }, 'Hold ⌥ to switch between adding and erasing. [ and ] change the size.'));
+  }
   // Brightness range: the whole mask for a Brightness mask, an optional limit for the others.
   const lumMask = m.kind === 'luminance';
   if (!lumMask) {
@@ -1470,7 +1597,7 @@ function renderToolbar() {
   $('#actions .primary').disabled = !ph;
   $('#modules [data-mod=develop]').disabled = !ph;
   for (const b of document.querySelectorAll('#modules button')) b.setAttribute('aria-pressed', b.classList.contains('on'));
-  $('#guidance').textContent = keys(S.tool === 'crop' ? 'Drag to crop  ·  Return to finish' : S.tool === 'brush' ? 'Paint to select  ·  [ ] Resize  ·  ⌥ Erase' : S.tool === 'wb' ? 'Click a neutral gray area' : '');
+  $('#guidance').textContent = keys(S.tool === 'crop' ? 'Drag to crop  ·  Return to finish' : S.tool === 'brush' ? 'Paint to select  ·  [ ] Resize  ·  ⌥ Erase' : S.tool === 'mbrush' ? (S.mbrush.erase ? 'Paint to erase from the mask' : 'Paint to add to the mask') + '  ·  [ ] Resize  ·  ⌥ Switch add / erase  ·  Esc Done' : S.tool === 'wb' ? 'Click a neutral gray area' : '');
   if (library) {
     const size = el('input', { type:'range', min:120, max:360, 'aria-label':'Thumbnail size', value:parseInt(getComputedStyle($('#grid')).getPropertyValue('--cell')) || 210 });
     size.addEventListener('input', () => $('#grid').style.setProperty('--cell', size.value + 'px'));
@@ -1644,6 +1771,8 @@ window.addEventListener('keydown', (e) => {
   else if ((k === 'w' || k === 'W') && S.dev) { if (S.module !== 'develop') setModule('develop'); setTool('wb'); }
   else if ((k === 'b' || k === 'B') && S.dev) setTool('brush');
   else if (k === 'o' && S.dev) { S.maskShow = !S.maskShow; renderMasksPanel(); requestRender(); }
+  else if (k === '[' && S.tool === 'mbrush') { S.mbrush.size = Math.max(5, Math.round(S.mbrush.size * 0.85)); renderMasksPanel(); requestRender(); }
+  else if (k === ']' && S.tool === 'mbrush') { S.mbrush.size = Math.min(600, Math.round(S.mbrush.size * 1.18)); renderMasksPanel(); requestRender(); }
   else if (k === '[') { S.brush.size = Math.max(5, S.brush.size * 0.85); requestRender(); }
   else if (k === ']') { S.brush.size = Math.min(400, S.brush.size * 1.18); requestRender(); }
   else if (k === 'Enter' && S.tool === 'crop') setTool(null);
